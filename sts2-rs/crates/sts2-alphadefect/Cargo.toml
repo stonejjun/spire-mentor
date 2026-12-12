@@ -90,6 +90,10 @@ path = "examples/infer_check.rs"
 name = "aoti_check"
 path = "examples/aoti_check.rs"
 
+[[example]]
+name = "endgame_gate0"
+path = "examples/endgame_gate0.rs"
+
 [dependencies]
 rayon = "1"
 sts2-core = { path = "../sts2-core" }
