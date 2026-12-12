@@ -23,7 +23,9 @@
 //! - **At the root:** the top `k` candidates (greedy always in), sequential
 //!   halving over `sims` simulations with common random numbers per round,
 //!   the final pick by `log p + Q/λ` among candidates with
-//!   `min_visits` backed-up simulations.
+//!   `min_visits` backed-up simulations. Optionally ([`Cfg::f48_amp_worlds`],
+//!   off by default) the two finalists of a first Act 3 boss root get more
+//!   common worlds and a paired t test picks between them.
 //! - **Width:** [`Cfg::width`] simulations are in flight at once, stepped
 //!   in lockstep, their leaves evaluated as one batch, as the original's
 //!   seven engine processes were (a visit is counted on the way down, Q
@@ -362,6 +364,16 @@ impl Node {
     }
 }
 
+/// How an amplified root ([`Cfg::f48_amp_worlds`]) is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum F48AmpMode {
+    /// The paired test alone: the rival if it passes, else the greedy move.
+    #[default]
+    PairedT,
+    /// The rival if it passes the paired test, else the `log p + Q/λ` pick.
+    Union,
+}
+
 /// The search's knobs (the original's defaults as run on Vast).
 #[derive(Clone, Debug)]
 pub struct Cfg {
@@ -389,6 +401,21 @@ pub struct Cfg {
     /// wave, so it descends through the expanded node instead of duplicating
     /// the leaf evaluation.
     pub defer_pending: bool,
+    /// Paired sample amplification in the first of Act 3's two bosses
+    /// ([`FightCtx::boss3_first`]): after the halving, the greedy move and the
+    /// other finalist are simulated on new worlds until they share this many,
+    /// and the pick follows [`Cfg::f48_amp_mode`]. 0, the default, is off.
+    /// A root whose finalists already share that many is left to the usual
+    /// rule.
+    pub f48_amp_worlds: usize,
+    /// The rival is taken when its paired t statistic against the greedy move
+    /// is at least this (with a positive mean difference and 8 shared worlds).
+    pub f48_amp_z: f64,
+    /// The pick of an amplified root.
+    pub f48_amp_mode: F48AmpMode,
+    /// Above 0: no worlds are added when the finalists already share 4 and
+    /// the rival's t statistic is under minus this.
+    pub f48_amp_skip_z: f64,
 }
 
 impl Default for Cfg {
@@ -408,6 +435,10 @@ impl Default for Cfg {
             rewards: Rewards::default(),
             opt: false,
             defer_pending: false,
+            f48_amp_worlds: 0,
+            f48_amp_z: 3.0,
+            f48_amp_mode: F48AmpMode::PairedT,
+            f48_amp_skip_z: 0.0,
         }
     }
 }
@@ -641,6 +672,43 @@ pub struct Out {
     /// candidates masked (P-6).
     pub merged: usize,
     pub masked: usize,
+    /// [`Cfg::f48_amp_worlds`]: worlds were added at the root, the extra
+    /// simulations they cost (both finalists), and whether the pick differs
+    /// from the `log p + Q/λ` one on the same, final Q values.
+    pub f48_amp_applied: bool,
+    pub f48_amp_extra_sims: usize,
+    pub f48_amp_changed_vs_std: bool,
+}
+
+/// `a - b` on each world seed both hold, in `a`'s order.
+fn shared_diffs(a: &[(u32, f64)], b: &[(u32, f64)]) -> Vec<f64> {
+    let b: HashMap<u32, f64> = b.iter().copied().collect();
+    a.iter()
+        .filter_map(|(sd, v)| b.get(sd).map(|w| v - w))
+        .collect()
+}
+
+/// `(n, mean d, SE, t)` of `d = a - b` over the worlds both hold; `None`
+/// under 2. As `paired` in `scripts/analyze_ad_trace_gate0.py`: a mean under
+/// 1e-6 is t = 0, and an SE under 1e-6 is an infinite t with the mean's sign.
+fn paired_stats(a: &[(u32, f64)], b: &[(u32, f64)]) -> Option<(usize, f64, f64, f64)> {
+    const ZERO: f64 = 1e-6;
+    let d = shared_diffs(a, b);
+    let n = d.len();
+    if n < 2 {
+        return None;
+    }
+    let mean = d.iter().sum::<f64>() / n as f64;
+    let var = d.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64;
+    let se = (var / n as f64).sqrt();
+    let t = if mean.abs() < ZERO {
+        0.0
+    } else if se >= ZERO {
+        mean / se
+    } else {
+        f64::INFINITY.copysign(mean)
+    };
+    Some((n, mean, se, t))
 }
 
 struct Live<W> {
@@ -868,6 +936,27 @@ pub fn search_with_trace<WS: Worlds, E: Eval>(
             .chain(ord.iter().take(keep).map(|&i| rest[i].clone()))
             .collect();
     }
+    // Paired sample amplification: more common worlds for the two finalists.
+    let mut amp_rival: Option<Key> = None;
+    let mut amp_extra = 0usize;
+    if cfg.f48_amp_worlds > 0 && ctx.boss3_first && alive.len() == 2 {
+        if let Some(rival) = alive.iter().find(|k| **k != gk).cloned() {
+            let (r, g) = (&s.ret[&rival], &s.ret[&gk]);
+            let shared = shared_diffs(r, g).len();
+            let hopeless = cfg.f48_amp_skip_z > 0.0
+                && paired_stats(r, g).is_some_and(|(n, _, _, t)| n >= 4 && t < -cfg.f48_amp_skip_z);
+            if !hopeless && shared < cfg.f48_amp_worlds {
+                let extra = (cfg.f48_amp_worlds - shared) as u32;
+                let sims: Vec<(u32, Key)> = (0..extra)
+                    .map(|j| dec_seed.wrapping_add(used + j))
+                    .flat_map(|sd| [(sd, gk.clone()), (sd, rival.clone())])
+                    .collect();
+                amp_extra = sims.len();
+                s.simulate(sims, &first)?;
+                amp_rival = Some(rival);
+            }
+        }
+    }
     // The pick: log prior + Q/λ among candidates with enough visits; ties
     // to the greedy move, then to the earlier candidate.
     let rn = &s.nodes[0];
@@ -885,7 +974,19 @@ pub fn search_with_trace<WS: Worlds, E: Eval>(
             best = Some((v, is_g, k.clone()));
         }
     }
-    let bk = best.map_or(gk.clone(), |b| b.2);
+    let std_bk = best.map_or(gk.clone(), |b| b.2);
+    let bk = match &amp_rival {
+        None => std_bk.clone(),
+        Some(rival) => {
+            let passes = paired_stats(&s.ret[rival], &s.ret[&gk])
+                .is_some_and(|(n, mean, _, t)| n >= 8 && mean > 0.0 && t >= cfg.f48_amp_z);
+            match cfg.f48_amp_mode {
+                _ if passes => rival.clone(),
+                F48AmpMode::PairedT => gk.clone(),
+                F48AmpMode::Union => std_bk.clone(),
+            }
+        }
+    };
     let mut o = std::mem::take(&mut s.out);
     o.best = idx(&bk);
     o.greedy = greedy;
@@ -893,6 +994,9 @@ pub fn search_with_trace<WS: Worlds, E: Eval>(
     o.changed = model_key.as_ref() != Some(&bk);
     o.merged = out.merged;
     o.masked = out.masked;
+    o.f48_amp_applied = amp_rival.is_some();
+    o.f48_amp_extra_sims = amp_extra;
+    o.f48_amp_changed_vs_std = bk != std_bk;
     o.nodes = s.nodes.len() - 1;
     o.q = cands
         .iter()
@@ -1282,5 +1386,320 @@ mod gate0a_tests {
         assert_eq!((out.leaf_evals, out.post, out.evals), (4, 4, 8));
         assert_eq!((out.collide_same_edge, out.dup_same_wave_xparent, out.dup_later), (2, 2, 0));
         assert_eq!((out.dup_info_extra, out.dup_frame_eq, out.dup_frame_ne), (1, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod f48_amp_tests {
+    use super::*;
+
+    const DEC: u32 = 1000;
+
+    /// The return of root candidate `c` in world `i` (the seed less `DEC`).
+    type Ret = fn(u32, usize) -> f64;
+
+    /// A move ends the fight: the world's value is `ret`, written in its frame.
+    struct Toy {
+        ret: Ret,
+        /// Every world started, as (world index, candidate).
+        starts: Vec<(u32, usize)>,
+    }
+
+    impl Worlds for Toy {
+        type W = Frame;
+
+        fn start(&mut self, seed: u32, first: usize) -> Result<Frame, String> {
+            let i = seed.wrapping_sub(DEC);
+            self.starts.push((i, first));
+            let mut f = Frame::default();
+            f.header[hdr::NUM_ACTIONS] = 1;
+            f.header[hdr::HP] = ((self.ret)(i, first) * 1e6).round() as i32;
+            Ok(f)
+        }
+
+        fn step(&mut self, _: &mut Frame, _: usize) -> Result<(), String> {
+            unreachable!("the fight is over after the root move")
+        }
+
+        fn frame<'a>(&self, w: &'a Frame) -> &'a Frame {
+            w
+        }
+
+        fn steps(&self, _: &Frame) -> usize {
+            1
+        }
+    }
+
+    struct Value;
+
+    impl Eval for Value {
+        fn eval(&self, frames: &[&Frame]) -> Result<Vec<(Vec<f64>, f64)>, String> {
+            Ok(frames
+                .iter()
+                .map(|f| (Vec::new(), f64::from(f.header[hdr::HP]) / 1e6))
+                .collect())
+        }
+    }
+
+    fn root(cands: usize) -> Frame {
+        let mut f = Frame::default();
+        f.header[hdr::IN_COMBAT] = 1;
+        f.header[hdr::NUM_ACTIONS] = cands as i32;
+        for i in 0..cands as i32 {
+            f.ci.extend_from_slice(&[2, -1, -1, i, 0]);
+            f.cf.extend_from_slice(&[0.0; fool_alphadefect_adapter::obs::CAND_FEATS]);
+        }
+        f
+    }
+
+    struct Run {
+        out: Out,
+        trace: RootReturns,
+        starts: Vec<(u32, usize)>,
+    }
+
+    fn run(ret: Ret, p: &[f64], boss3_first: bool, cfg: &Cfg) -> Run {
+        let mut toy = Toy {
+            ret,
+            starts: Vec::new(),
+        };
+        let mut trace = RootReturns::new();
+        let ctx = FightCtx {
+            boss3_first,
+            floor0: 0,
+        };
+        let out = search_with_trace(
+            &mut toy,
+            &Value,
+            &root(p.len()),
+            p,
+            DEC,
+            ctx,
+            cfg,
+            Some(&mut trace),
+        )
+        .expect("search");
+        Run {
+            out,
+            trace,
+            starts: toy.starts,
+        }
+    }
+
+    fn assert_same(a: &Run, b: &Run) {
+        assert_eq!(a.starts, b.starts);
+        assert_eq!(a.trace, b.trace);
+        let key = |o: &Out| {
+            (
+                (o.best, o.greedy, o.cands.clone(), o.changed),
+                o.q.iter()
+                    .map(|&(c, q, n)| (c, q.to_bits(), n))
+                    .collect::<Vec<_>>(),
+                (o.sims, o.evals, o.term, o.post, o.batches, o.nodes, o.depth),
+                (
+                    o.f48_amp_applied,
+                    o.f48_amp_extra_sims,
+                    o.f48_amp_changed_vs_std,
+                ),
+            )
+        };
+        assert_eq!(key(&a.out), key(&b.out));
+    }
+
+    fn amp(worlds: usize) -> Cfg {
+        Cfg {
+            f48_amp_worlds: worlds,
+            ..Cfg::default()
+        }
+    }
+
+    /// Greedy 0.65 against 0.35: the rival needs `ΔQ > λ ln(0.65/0.35)`,
+    /// about 0.037, under the usual rule.
+    const P: [f64; 2] = [0.65, 0.35];
+
+    fn jitter(i: u32) -> f64 {
+        f64::from(i % 3) * 0.001
+    }
+
+    /// The rival is better by about 0.03 in every world.
+    fn small_edge(i: u32, c: usize) -> f64 {
+        0.3 + f64::from(i % 5) * 0.05 + if c == 1 { 0.03 + jitter(i) } else { 0.0 }
+    }
+
+    /// The rival's difference alternates ±0.2.
+    fn noise(i: u32, c: usize) -> f64 {
+        0.5 + if c == 1 {
+            if i.is_multiple_of(2) {
+                0.2
+            } else {
+                -0.2
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// A large but noisy edge: mean +0.1, t about 2.
+    fn noisy_edge(i: u32, c: usize) -> f64 {
+        0.5 + if c == 1 {
+            if i.is_multiple_of(2) {
+                0.4
+            } else {
+                -0.2
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// The rival is worse by about 0.1 in every world.
+    fn worse(i: u32, c: usize) -> f64 {
+        0.5 - if c == 1 { 0.1 + jitter(i) } else { 0.0 }
+    }
+
+    #[test]
+    fn paired_stats_is_the_scripts() {
+        let w = |v: &[f64]| -> Vec<(u32, f64)> {
+            v.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect()
+        };
+        let g = w(&[0.1, 0.1, 0.1, 0.1]);
+        let c = w(&[0.14, 0.15, 0.14, 0.15]);
+        let (n, d, se, t) = paired_stats(&c, &g).unwrap();
+        assert_eq!(n, 4);
+        assert!((d - 0.045).abs() < 1e-12);
+        assert!((se - 0.005 / 3f64.sqrt()).abs() < 1e-12);
+        assert!((t - 0.045 / se).abs() < 1e-9);
+        // Shared seeds only, in any order; under two there is no t.
+        let some = [(3, 0.15), (9, 1.0), (1, 0.15)];
+        assert_eq!(paired_stats(&some, &g).unwrap().0, 2);
+        assert!(paired_stats(&some[..2], &g).is_none());
+        // No spread: infinite with the mean's sign, 0 for no difference.
+        let up = w(&[0.5, 0.5]);
+        assert_eq!(paired_stats(&up, &g).unwrap().3, f64::INFINITY);
+        assert_eq!(paired_stats(&g, &up).unwrap().3, f64::NEG_INFINITY);
+        assert_eq!(paired_stats(&g, &g).unwrap().3, 0.0);
+    }
+
+    #[test]
+    fn zero_worlds_is_off_whatever_the_other_knobs() {
+        let base = run(small_edge, &P, true, &Cfg::default());
+        let off = Cfg {
+            f48_amp_z: 0.0,
+            f48_amp_mode: F48AmpMode::Union,
+            f48_amp_skip_z: 5.0,
+            ..amp(0)
+        };
+        let got = run(small_edge, &P, true, &off);
+        assert_same(&base, &got);
+        assert_eq!((got.out.sims, got.out.best), (32, 0));
+        assert!(!got.out.f48_amp_applied && got.out.f48_amp_extra_sims == 0);
+    }
+
+    #[test]
+    fn only_the_first_act3_boss_amplifies() {
+        let base = run(small_edge, &P, false, &Cfg::default());
+        let got = run(small_edge, &P, false, &amp(64));
+        assert_same(&base, &got);
+        assert_eq!((got.out.sims, got.out.best), (32, 0));
+        assert!(!got.out.f48_amp_applied);
+    }
+
+    #[test]
+    fn a_small_steady_edge_is_taken_after_amplification() {
+        let base = run(small_edge, &P, true, &Cfg::default());
+        assert_eq!(base.out.best, 0, "the usual rule keeps the greedy move");
+        assert!(!base.out.changed);
+        let got = run(small_edge, &P, true, &amp(32));
+        assert_eq!((got.out.best, got.out.changed), (1, true));
+        assert!(got.out.f48_amp_applied && got.out.f48_amp_changed_vs_std);
+        assert_eq!((got.out.f48_amp_extra_sims, got.out.sims), (32, 64));
+        assert!(got.out.q.iter().all(|x| x.2 == 32), "{:?}", got.out.q);
+        // The same first 32 worlds, then new ones: the greedy move, then the
+        // rival, seed by seed.
+        assert_eq!(got.starts[..32], base.starts[..]);
+        let extra: Vec<(u32, usize)> = (16..32).flat_map(|i| [(i, 0), (i, 1)]).collect();
+        assert_eq!(got.starts[32..], extra[..]);
+        for (_, returns) in &got.trace {
+            let mut seeds: Vec<u32> = returns.iter().map(|x| x.0 - DEC).collect();
+            seeds.sort_unstable();
+            assert_eq!(seeds, (0..32).collect::<Vec<_>>());
+        }
+        // A threshold the edge does not reach keeps the greedy move.
+        let strict = Cfg {
+            f48_amp_z: 1e6,
+            ..amp(32)
+        };
+        assert_eq!(run(small_edge, &P, true, &strict).out.best, 0);
+    }
+
+    #[test]
+    fn noise_keeps_the_greedy_move() {
+        let got = run(noise, &P, true, &amp(32));
+        assert!(got.out.f48_amp_applied && !got.out.f48_amp_changed_vs_std);
+        assert_eq!((got.out.best, got.out.changed), (0, false));
+    }
+
+    #[test]
+    fn a_clearly_worse_rival_gets_no_more_worlds() {
+        let skip = Cfg {
+            f48_amp_skip_z: 2.0,
+            ..amp(32)
+        };
+        let base = run(worse, &P, true, &Cfg::default());
+        let got = run(worse, &P, true, &skip);
+        assert_same(&base, &got);
+        assert!(!got.out.f48_amp_applied);
+        // Without the skip the worlds are added; a better rival is not skipped.
+        let full = run(worse, &P, true, &amp(32));
+        assert_eq!((full.out.f48_amp_extra_sims, full.out.best), (32, 0));
+        assert_eq!(run(small_edge, &P, true, &skip).out.f48_amp_extra_sims, 32);
+    }
+
+    #[test]
+    fn union_adds_to_the_usual_rule_and_paired_t_replaces_it() {
+        let union = Cfg {
+            f48_amp_mode: F48AmpMode::Union,
+            ..amp(32)
+        };
+        // A noisy large edge: the usual rule takes it, the t test does not.
+        assert_eq!(run(noisy_edge, &P, true, &Cfg::default()).out.best, 1);
+        let t = run(noisy_edge, &P, true, &amp(32)).out;
+        assert_eq!(
+            (t.best, t.changed, t.f48_amp_changed_vs_std),
+            (0, false, true)
+        );
+        let u = run(noisy_edge, &P, true, &union).out;
+        assert_eq!(
+            (u.best, u.changed, u.f48_amp_changed_vs_std),
+            (1, true, false)
+        );
+        // A small steady edge: the t test takes it in both modes.
+        let u = run(small_edge, &P, true, &union).out;
+        assert_eq!((u.best, u.f48_amp_changed_vs_std), (1, true));
+    }
+
+    #[test]
+    fn only_the_two_finalists_share_new_worlds() {
+        // Candidate 2 is bad: the first round drops it.
+        fn three(i: u32, c: usize) -> f64 {
+            if c == 2 {
+                0.0
+            } else {
+                small_edge(i, c)
+            }
+        }
+        let p = [0.6, 0.3, 0.1];
+        let base = run(three, &p, true, &Cfg::default());
+        let got = run(three, &p, true, &amp(48));
+        // 5 worlds for three, 8 for the two finalists, then 35 more.
+        assert_eq!((base.out.sims, got.out.sims), (31, 31 + 70));
+        assert_eq!(got.out.f48_amp_extra_sims, 70);
+        let visits: Vec<u32> = got.out.q.iter().map(|x| x.2).collect();
+        assert_eq!(visits, vec![48, 48, 5]);
+        assert_eq!(got.starts[31..33], [(13, 0), (13, 1)]);
+        // Finalists that already share the target are left to the usual rule.
+        let done = run(three, &p, true, &amp(13));
+        assert_same(&base, &done);
+        assert!(!done.out.f48_amp_applied);
     }
 }

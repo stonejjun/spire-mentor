@@ -32,6 +32,11 @@
 //! `--ad-boss-sims` / `--ad-boss-k` give boss fights their own simulations
 //! and root candidates, `--ad-hard-boss-sims` / `--ad-hard-boss-k` those of
 //! Act 3's bosses and Vantom (0, the default, keeps the value one level up).
+//! `--ad-f48-worlds N` (0, the default, is off) gives the two finalists of a
+//! first Act 3 boss root N shared worlds and lets a paired t test choose
+//! between them: `--ad-f48-z 3.0`, `--ad-f48-mode paired-t|union`,
+//! `--ad-f48-skip-z 0` (above 0, a clearly worse rival gets no more worlds).
+//! The record's `ad` object counts them (`f48_amp_*`).
 //!
 //! `--ooc-search`: the out-of-combat scenario lookahead
 //! ([`sts2_alphadefect::ooc_search`], which documents it) at the unsure
@@ -152,7 +157,7 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_advisor::instinct::combat_form;
 use sts2_advisor::search::RecommendConfig;
-use sts2_alphadefect::ad_search::{first_index, frame_keys};
+use sts2_alphadefect::ad_search::{first_index, frame_keys, F48AmpMode};
 use sts2_alphadefect::boundary_utility::BoundaryArg;
 use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
@@ -236,6 +241,13 @@ struct Args {
     ad_opt: bool,
     /// `--ad-defer`: defer lockstep collisions on unexpanded leaves by one wave.
     ad_defer: bool,
+    /// `--ad-f48-worlds` / `--ad-f48-z` / `--ad-f48-mode` / `--ad-f48-skip-z`:
+    /// paired sample amplification in the first Act 3 boss
+    /// (`ad_search::Cfg::f48_amp_worlds`; 0 worlds, the default, is off).
+    ad_f48_worlds: usize,
+    ad_f48_z: f64,
+    ad_f48_mode: F48AmpMode,
+    ad_f48_skip_z: f64,
     fight_net: Option<PathBuf>,
     net_cfg: NetCfg,
     /// `--game-version`: the build the runs are played on.
@@ -271,6 +283,7 @@ fn usage() -> ! {
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
+         [--ad-f48-worlds 0] [--ad-f48-z 3.0] [--ad-f48-mode paired-t|union] [--ad-f48-skip-z 0] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
          [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
@@ -325,6 +338,10 @@ fn parse_from(v: Vec<String>) -> Args {
         ad_tau: 0.9,
         ad_opt: false,
         ad_defer: false,
+        ad_f48_worlds: 0,
+        ad_f48_z: 3.0,
+        ad_f48_mode: F48AmpMode::PairedT,
+        ad_f48_skip_z: 0.0,
         fight_net: None,
         net_cfg: NetCfg {
             screen: 4096,
@@ -496,6 +513,16 @@ fn parse_from(v: Vec<String>) -> Args {
             "--ad-lam" => a.ad_lam = next().parse().unwrap_or_else(|_| usage()),
             "--ad-k" => a.ad_k = next().parse().unwrap_or_else(|_| usage()),
             "--ad-tau" => a.ad_tau = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-f48-worlds" => a.ad_f48_worlds = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-f48-z" => a.ad_f48_z = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-f48-skip-z" => a.ad_f48_skip_z = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-f48-mode" => {
+                a.ad_f48_mode = match next().as_str() {
+                    "paired-t" => F48AmpMode::PairedT,
+                    "union" => F48AmpMode::Union,
+                    _ => usage(),
+                }
+            }
             "--ooc-search" => {
                 ooc_on = true;
                 i += 1;
@@ -617,6 +644,13 @@ fn parse_from(v: Vec<String>) -> Args {
         usage();
     }
     if a.concurrent == 0 || (a.dump_ad_trace.is_some() && !a.ad) {
+        usage();
+    }
+    // Amplification is part of the AD search; its thresholds are not negative.
+    if (a.ad_f48_worlds > 0 && !a.ad)
+        || !(a.ad_f48_z.is_finite() && a.ad_f48_z >= 0.0)
+        || !(a.ad_f48_skip_z.is_finite() && a.ad_f48_skip_z >= 0.0)
+    {
         usage();
     }
     if a.concurrent > 1 && (a.mode != Mode::Greedy || !a.batches()) {
@@ -974,6 +1008,10 @@ fn play_run(
         tau: args.ad_tau,
         opt: args.ad_opt,
         defer_pending: args.ad_defer,
+        f48_amp_worlds: args.ad_f48_worlds,
+        f48_amp_z: args.ad_f48_z,
+        f48_amp_mode: args.ad_f48_mode,
+        f48_amp_skip_z: args.ad_f48_skip_z,
         ..Default::default()
     };
     loop {
@@ -1703,6 +1741,9 @@ struct AdStats {
     kills: usize,
     merged: usize,
     masked: usize,
+    f48_amp_roots: usize,
+    f48_amp_extra_sims: usize,
+    f48_amp_changed_vs_std: usize,
 }
 
 impl AdStats {
@@ -1733,6 +1774,9 @@ impl AdStats {
         self.kills += usize::from(o.kill);
         self.merged += o.merged;
         self.masked += o.masked;
+        self.f48_amp_roots += usize::from(o.f48_amp_applied);
+        self.f48_amp_extra_sims += o.f48_amp_extra_sims;
+        self.f48_amp_changed_vs_std += usize::from(o.f48_amp_changed_vs_std);
     }
 
     fn to_value(&self) -> Value {
@@ -1747,7 +1791,9 @@ impl AdStats {
                "nodes": self.nodes, "chance": self.chance, "term": self.term, "post": self.post,
                "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth,
                "batches": self.batches, "ms": self.ms.round(), "ms_worlds": self.ms_worlds.round(), "ms_eval": self.ms_eval.round(),
-               "kills": self.kills, "merged": self.merged, "masked": self.masked})
+               "kills": self.kills, "merged": self.merged, "masked": self.masked,
+               "f48_amp_roots": self.f48_amp_roots, "f48_amp_extra_sims": self.f48_amp_extra_sims,
+               "f48_amp_changed_vs_std": self.f48_amp_changed_vs_std})
     }
 }
 
@@ -2365,6 +2411,44 @@ mod tests {
         let p = parse("--concurrent 4 --infer aoti:model:1");
         assert!(p.concurrent == 4 && p.batches() && p.infer == "aoti:model:1");
         assert!(!parse("").batches());
+    }
+
+    #[test]
+    fn f48_amplification_flags() {
+        let p = parse("--ad");
+        assert_eq!(
+            (p.ad_f48_worlds, p.ad_f48_z, p.ad_f48_skip_z),
+            (0, 3.0, 0.0)
+        );
+        assert_eq!(p.ad_f48_mode, F48AmpMode::PairedT);
+        let p =
+            parse("--ad --ad-f48-worlds 48 --ad-f48-z 2.5 --ad-f48-mode union --ad-f48-skip-z 2");
+        assert_eq!(
+            (p.ad_f48_worlds, p.ad_f48_z, p.ad_f48_skip_z),
+            (48, 2.5, 2.0)
+        );
+        assert_eq!(p.ad_f48_mode, F48AmpMode::Union);
+        let p = parse("--ad --ad-f48-mode paired-t --ad-f48-worlds 64 -v");
+        assert_eq!((p.ad_f48_worlds, p.ad_f48_mode), (64, F48AmpMode::PairedT));
+        assert!(p.verbose);
+    }
+
+    /// The record's `ad` object sums the amplification fields.
+    #[test]
+    fn f48_amplification_is_summed_in_the_record() {
+        let mut ad = AdStats::default();
+        let mut o = sts2_alphadefect::ad_search::Out::default();
+        ad.note(&o);
+        o.f48_amp_applied = true;
+        o.f48_amp_extra_sims = 72;
+        ad.note(&o);
+        o.f48_amp_changed_vs_std = true;
+        ad.note(&o);
+        let v = ad.to_value();
+        assert_eq!(v["searches"], json!(3));
+        assert_eq!(v["f48_amp_roots"], json!(2));
+        assert_eq!(v["f48_amp_extra_sims"], json!(144));
+        assert_eq!(v["f48_amp_changed_vs_std"], json!(1));
     }
 
     #[test]
