@@ -19,7 +19,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
 
-use super::{Prepared, Raw};
+use super::{Prepared, Raw, Signature};
 
 /// The execution provider a session runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +41,8 @@ impl Ep {
 /// Sessions on one execution provider.
 pub(crate) struct OrtModel {
     ep: Ep,
-    /// The export takes `cand_mult` (a seventh input): candidates deduplicated.
-    pub(crate) dedup: bool,
+    /// What the export reads beyond the frame arrays.
+    pub(crate) sig: Signature,
     /// The export has the survival head (a fifth output).
     surv: bool,
     sessions: Vec<Mutex<Session>>,
@@ -53,7 +53,7 @@ impl std::fmt::Debug for OrtModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrtModel")
             .field("ep", &self.ep)
-            .field("dedup", &self.dedup)
+            .field("sig", &self.sig)
             .field("sessions", &self.sessions.len())
             .finish_non_exhaustive()
     }
@@ -138,14 +138,8 @@ impl OrtModel {
             .map(|_| session(env, path, ep, intra).map(Mutex::new))
             .collect::<Result<Vec<_>, _>>()?;
         let first = lock(&sessions[0]);
-        let inputs = first.inputs();
-        let dedup = match inputs.len() {
-            6 => false,
-            7 if inputs[6].name() == "cand_mult" => true,
-            _ => {
-                return Err("expected six frame inputs and optional seventh input cand_mult".into())
-            }
-        };
+        let names: Vec<&str> = first.inputs().iter().map(|i| i.name()).collect();
+        let sig = Signature::of(&names)?;
         let outputs = first.outputs().len();
         if outputs < 4 {
             return Err(format!(
@@ -155,7 +149,7 @@ impl OrtModel {
         drop(first);
         Ok(Self {
             ep,
-            dedup,
+            sig,
             surv: outputs >= 5,
             sessions,
             next: AtomicUsize::new(0),
@@ -194,7 +188,7 @@ impl OrtModel {
             tf,
             ci,
             cf,
-            counts,
+            extra,
         } = p;
         let mut inputs: Vec<SessionInputValue<'_>> = vec![
             Tensor::from_array(([header.len()], header))
@@ -216,9 +210,8 @@ impl OrtModel {
                 .map_err(e)?
                 .into(),
         ];
-        if self.dedup {
-            let counts = counts.ok_or("the model takes cand_mult")?;
-            inputs.push(Tensor::from_array(([c], counts)).map_err(e)?.into());
+        for (shape, values) in extra {
+            inputs.push(Tensor::from_array((shape, values)).map_err(e)?.into());
         }
         let mut session = self.session();
         let out = session.run(inputs.as_slice()).map_err(e)?;

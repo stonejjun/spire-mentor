@@ -304,3 +304,53 @@ fn a_relics_choose_a_card_offer_is_answered() {
         .count();
     assert_eq!(skip, 1, "the screen's skip: {advice}");
 }
+
+/// Any export through the advisor's own path: the hosts it encodes with carry
+/// what the model reads (a v5 export's tactical block among it), in a fight
+/// (the rules and searches on their copies) and on a screen.
+#[test]
+#[ignore = "requires STS2_AD_LIVE_MODEL"]
+fn the_advisor_feeds_the_named_model_what_it_reads() {
+    use sts2_advisor::instinct_advisor::Context;
+    let path = PathBuf::from(std::env::var("STS2_AD_LIVE_MODEL").expect("STS2_AD_LIVE_MODEL"));
+    sts2_advisor::serve::install_engine();
+    let brain = AlphaDefect::new(path);
+    let names = sts2_advisor::display_names::Names::default();
+    let mut requests: Vec<(serde_json::Value, &str)> = include_str!("fixtures/live_g0_slice.jsonl")
+        .lines()
+        .map(|l| {
+            let rec: serde_json::Value = serde_json::from_str(l).expect("json");
+            (rec["request"].clone(), "combat_action")
+        })
+        .collect();
+    requests.push((
+        serde_json::from_str(include_str!("fixtures/brain_leech_select.json")).expect("fixture"),
+        "card_select",
+    ));
+    for (state, advice_for) in &requests {
+        let ctx = Context {
+            names: &names,
+            cfg: None,
+            mirror: None,
+            session: None,
+            sims: None,
+        };
+        let mut log = Vec::new();
+        let advice = brain
+            .advise(state, advice_for, ctx, &mut log)
+            .unwrap_or_else(|e| panic!("{advice_for}: {e:?} {log:?}"));
+        assert_eq!(advice["brain"], "instinct", "{advice}");
+        assert!(
+            !format!("{advice}{log:?}").contains("tactical block"),
+            "{advice} {log:?}"
+        );
+        let (_, read) = brain.last().expect("a read");
+        assert!(read.out.value.is_finite());
+        eprintln!(
+            "{advice_for}: {} candidates, value {:.3}, survival {:?}",
+            read.out.logits.len(),
+            read.out.value,
+            read.out.survival()
+        );
+    }
+}

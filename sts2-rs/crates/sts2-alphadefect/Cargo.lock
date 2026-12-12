@@ -1557,6 +1557,7 @@ dependencies = [
  "libloading",
  "mimalloc",
  "ort",
+ "prost",
  "rayon",
  "serde_json",
  "sim-advisor",

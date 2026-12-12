@@ -123,6 +123,9 @@ libloading = "0.9"
 [dev-dependencies]
 # The AOTI fixtures are gzipped.
 flate2 = "1"
+# The signature tests build their ONNX files (tests/support/signature_onnx.rs)
+# from tract's protobuf types.
+prost = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "directml"] }

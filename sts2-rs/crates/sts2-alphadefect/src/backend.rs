@@ -383,6 +383,15 @@ impl RunTrack {
 }
 
 impl RunTrack {
+    /// The frames of this run's hosts carry the tactical block when `model`
+    /// reads it (the latches keep the switch over restarts, and every copy of
+    /// the host takes it).
+    fn arm(&mut self, model: &Model) {
+        self.host
+            .obs_state_mut()
+            .set_tactical(model.tactical_calc());
+    }
+
     /// Keep the fight a `combat_action` just read (its host and latches as
     /// the read left them), for an in-fight select that follows.
     fn snap_fight(&mut self, rm: &RunManager, state: &Value) {
@@ -1451,6 +1460,7 @@ impl AlphaDefect {
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, "combat_action");
+        t.arm(&model);
         let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
         configure(&mut rm);
         let room = sts2_advisor::instinct_combat::room_kind(state);
@@ -3089,6 +3099,7 @@ impl AlphaDefect {
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, "card_select");
+        t.arm(&model);
         let out = self.fight_select(&model, t, state, fight);
         t.last_screen = Some("card_select".into());
         out
@@ -3492,6 +3503,7 @@ impl AlphaDefect {
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, advice_for);
+        t.arm(&model);
         let ctx = Context { names: &names, cfg: None, mirror: None, session: None, sims: None };
         let mut keep = None;
         let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -3767,6 +3779,7 @@ impl ExternalBrain for AlphaDefect {
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, advice_for);
+        t.arm(&model);
         let mut lane_log = Vec::new();
         let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
             // Any decision the mod sends its kit's frame for (protocol v6):

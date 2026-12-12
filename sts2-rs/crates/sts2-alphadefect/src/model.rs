@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 
 mod ort_rt;
 
-use fool_alphadefect_adapter::obs::{self, Frame};
+use crate::aoti::domain_calc::{Calc, Obs, CAND_DC, GLOB_DC};
+use fool_alphadefect_adapter::obs::{self, tac, Frame};
 use rayon::prelude::*;
 use tract_onnx::prelude::*;
 
@@ -87,7 +88,7 @@ pub(crate) fn frame_key(f: &Frame) -> (u64, u64) {
 
 #[derive(Debug)]
 enum Backend {
-    Tract(Plan, bool),
+    Tract(Plan, Signature),
     Ort(Box<OrtRt>),
     #[cfg(unix)]
     Remote(crate::remote::Remote),
@@ -104,14 +105,14 @@ struct OrtRt {
     /// Why ONNX Runtime was given up, once it was.
     failed: OnceLock<String>,
     /// Tract's plan, loaded when ONNX Runtime fails.
-    tract: OnceLock<Result<(Plan, bool), String>>,
+    tract: OnceLock<Result<(Plan, Signature), String>>,
 }
 
 impl OrtRt {
     /// One frame: through ONNX Runtime until it fails, then through tract.
     fn eval(&self, f: &Frame) -> Result<Output, String> {
         if self.failed.get().is_none() {
-            let (p, scatter) = prepare(f, self.ort.dedup)?;
+            let (p, scatter) = prepare(f, self.ort.sig)?;
             let c = p.c;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ort.run(p)))
                 .unwrap_or_else(|_| Err("panicked".into()))
@@ -129,7 +130,7 @@ impl OrtRt {
             }
         }
         match self.tract.get_or_init(|| tract_plan(&self.path)) {
-            Ok((plan, dedup)) => eval_tract(plan, f, *dedup),
+            Ok((plan, sig)) => eval_tract(plan, f, *sig),
             Err(e) => Err(format!(
                 "{} failed ({}) and tract did not load: {e}",
                 self.ort.ep().name(),
@@ -314,8 +315,8 @@ impl Model {
     ///
     /// The file is missing or tract refuses it.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let (plan, dedup) = tract_plan(path)?;
-        Ok(Self::with(Backend::Tract(plan, dedup)))
+        let (plan, sig) = tract_plan(path)?;
+        Ok(Self::with(Backend::Tract(plan, sig)))
     }
 
     /// Load the model at `path` on the backend `STS2_INFER_BACKEND` asks for
@@ -522,15 +523,18 @@ impl Model {
     }
 
     /// The backend takes the tactical extension block: the hosts that encode
-    /// its frames must have it on (`ObsState::set_tactical`). Only a remote
-    /// `ADINFER2` server and a compiled checkpoint with `tactical_calc` do.
+    /// its frames must have it on (`ObsState::set_tactical`). A remote
+    /// `ADINFER2` server, a compiled checkpoint with `tactical_calc` and an
+    /// ONNX export with the `glob_tc` / `cand_tc` inputs do.
     #[must_use]
     pub fn tactical_calc(&self) -> bool {
         match &self.backend {
+            Backend::Tract(_, sig) => sig.tactical_calc,
+            // The same file when ONNX Runtime has fallen back to tract.
+            Backend::Ort(o) => o.ort.sig.tactical_calc,
             #[cfg(unix)]
             Backend::Remote(r) => r.tactical_calc(),
             Backend::Aoti(a) => a.tactical_calc(),
-            _ => false,
         }
     }
 
@@ -633,7 +637,7 @@ impl Model {
             return Ok(o);
         }
         let o = self.timed(1, || match &self.backend {
-            Backend::Tract(plan, dedup) => eval_tract(plan, f, *dedup),
+            Backend::Tract(plan, sig) => eval_tract(plan, f, *sig),
             Backend::Ort(o) => o.eval(f),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
@@ -659,8 +663,8 @@ impl Model {
             return Err("a frame with no candidates".into());
         }
         match &self.backend {
-            Backend::Tract(plan, dedup) => {
-                self.eval_side_by_side(fs, true, |f| eval_tract(plan, f, *dedup))
+            Backend::Tract(plan, sig) => {
+                self.eval_side_by_side(fs, true, |f| eval_tract(plan, f, *sig))
             }
             Backend::Ort(o) => self.eval_side_by_side(fs, o.side_by_side(), |f| o.eval(f)),
             #[cfg(unix)]
@@ -828,28 +832,79 @@ pub(crate) fn candidate_classes(ti: &[i32], tf: &[f32], ci: &[i32], cf: &[f32]) 
     classes
 }
 
-/// Load and optimize the model at `path` for tract; whether it takes
-/// `cand_mult`.
-fn tract_plan(path: &Path) -> Result<(Plan, bool), String> {
+/// The frame arrays every export takes: `header`, the token ints, features and
+/// privileged features, the candidate ints and features.
+const FRAME_INPUTS: usize = 6;
+
+/// What an export reads beyond the [`FRAME_INPUTS`], told by its input names
+/// (`experiments/advisor/framenet.py`): after the frame arrays, in this order,
+/// each part when the checkpoint has it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Signature {
+    /// `cand_mult`: one row per candidate class, with the class's size.
+    pub(crate) dedup: bool,
+    /// `glob_dc`, `cand_dc`: the domain calculator ([`crate::aoti::domain_calc`]).
+    pub(crate) domain_calc: bool,
+    /// `glob_tc`, `cand_tc`: the frame's tactical block.
+    pub(crate) tactical_calc: bool,
+}
+
+impl Signature {
+    /// The signature of a model with inputs `names`.
+    ///
+    /// # Errors
+    ///
+    /// Fewer than the frame arrays, or another input after them (an unknown
+    /// name, half a pair, or out of order).
+    pub(crate) fn of(names: &[&str]) -> Result<Self, String> {
+        let bad = || {
+            format!(
+                "expected six frame inputs, then optionally cand_mult, glob_dc with cand_dc and glob_tc with cand_tc, in that order; the model has {names:?}"
+            )
+        };
+        let mut rest = names.get(FRAME_INPUTS..).ok_or_else(bad)?;
+        let mut take = |want: &[&str]| {
+            let found = rest.starts_with(want);
+            if found {
+                rest = &rest[want.len()..];
+            }
+            found
+        };
+        let sig = Self {
+            dedup: take(&["cand_mult"]),
+            domain_calc: take(&["glob_dc", "cand_dc"]),
+            tactical_calc: take(&["glob_tc", "cand_tc"]),
+        };
+        if rest.is_empty() {
+            Ok(sig)
+        } else {
+            Err(bad())
+        }
+    }
+}
+
+/// Load and optimize the model at `path` for tract; what it reads.
+fn tract_plan(path: &Path) -> Result<(Plan, Signature), String> {
     let model = tract_onnx::onnx()
         .model_for_path(path)
         .map_err(|e| format!("{e:#}"))?;
     let inputs = model.input_outlets().map_err(|e| e.to_string())?;
-    let dedup = match inputs.len() {
-        6 => false,
-        7 if model.node(inputs[6].node).name == "cand_mult" => true,
-        _ => return Err("expected six frame inputs and optional seventh input cand_mult".into()),
-    };
+    let names: Vec<&str> = inputs
+        .iter()
+        .map(|o| model.node(o.node).name.as_str())
+        .collect();
+    let sig = Signature::of(&names)?;
     let plan = model
         .into_optimized()
         .and_then(|m| m.into_runnable())
         .map_err(|e| format!("{e:#}"))?;
-    Ok((plan, dedup))
+    Ok((plan, sig))
 }
 
 /// A frame's inputs as the export takes them (the privileged token
 /// features, zeros, are left to the backend): `s` tokens, `c` candidates
-/// (one per class when deduplicated, `counts` their sizes).
+/// (one per class when deduplicated), and in `extra` the inputs after the
+/// frame arrays, in the model's order: shape and values.
 pub(crate) struct Prepared {
     s: usize,
     c: usize,
@@ -858,7 +913,7 @@ pub(crate) struct Prepared {
     tf: Vec<f32>,
     ci: Vec<i64>,
     cf: Vec<f32>,
-    counts: Option<Vec<f32>>,
+    extra: Vec<(Vec<usize>, Vec<f32>)>,
 }
 
 /// The export's outputs, flat, before the classes are scattered back.
@@ -870,8 +925,15 @@ pub(crate) struct Raw {
     surv: Option<Vec<f32>>,
 }
 
-/// A frame's inputs, and with `dedup` each candidate's class.
-fn prepare(f: &Frame, dedup: bool) -> Result<(Prepared, Option<Vec<usize>>), String> {
+/// A frame's inputs for a model that reads `sig`, and with `sig.dedup` each
+/// candidate's class. The calculators' candidate rows of a class are its first
+/// candidate's, as the training batches keep them.
+///
+/// # Errors
+///
+/// A frame whose arrays disagree, or without the tactical block a model that
+/// reads it needs (a zero block would be a different input, silently).
+fn prepare(f: &Frame, sig: Signature) -> Result<(Prepared, Option<Vec<usize>>), String> {
     let s = f.num_tokens();
     let ti = &f.ti[f.tok_base * obs::TOK_INTS..];
     let tf = &f.tf[f.tok_base * obs::TOK_FEATS..];
@@ -881,7 +943,7 @@ fn prepare(f: &Frame, dedup: bool) -> Result<(Prepared, Option<Vec<usize>>), Str
         return Err("frame feature row count mismatch".into());
     }
     let ints = |v: &[i32]| v.iter().map(|&x| i64::from(x)).collect::<Vec<i64>>();
-    let classes = dedup.then(|| candidate_classes(ti, tf, ci, cf));
+    let classes = sig.dedup.then(|| candidate_classes(ti, tf, ci, cf));
     let (ci, cf) = if let Some(classes) = &classes {
         let cand_rows = ci.as_chunks::<{ obs::CAND_INTS }>().0;
         let feats = cf.as_chunks::<{ obs::CAND_FEATS }>().0;
@@ -897,10 +959,39 @@ fn prepare(f: &Frame, dedup: bool) -> Result<(Prepared, Option<Vec<usize>>), Str
         (ints(ci), cf.to_vec())
     };
     let c = ci.len() / obs::CAND_INTS;
-    let (counts, scatter) = match classes {
-        Some(Classes { counts, scatter, .. }) => (Some(counts), Some(scatter)),
-        None => (None, None),
+    let (reps, counts, scatter) = match classes {
+        Some(Classes {
+            reps,
+            counts,
+            scatter,
+        }) => (reps, Some(counts), Some(scatter)),
+        None => ((0..c).collect(), None, None),
     };
+    let mut extra = Vec::new();
+    if let Some(counts) = counts {
+        extra.push((vec![c], counts));
+    }
+    if sig.domain_calc {
+        let mut calc = Calc::default();
+        calc.compute(&Obs::of(f)?);
+        extra.push((vec![GLOB_DC], calc.glob.to_vec()));
+        let rows = reps.iter().flat_map(|&i| calc.cand[i]).collect();
+        extra.push((vec![c, CAND_DC], rows));
+    }
+    if sig.tactical_calc {
+        let n = f.num_cands();
+        let (rows, rest) = f.xc.as_chunks::<{ tac::CAND }>();
+        if f.xg.len() != tac::GLOB || rows.len() != n || !rest.is_empty() {
+            return Err(format!(
+                "tactical block: {} global values and {} candidate values for {n} candidates (the host's tactical switch is off?)",
+                f.xg.len(),
+                f.xc.len()
+            ));
+        }
+        extra.push((vec![tac::GLOB], f.xg.clone()));
+        let rows = reps.iter().flat_map(|&i| rows[i]).collect();
+        extra.push((vec![c, tac::CAND], rows));
+    }
     Ok((
         Prepared {
             s,
@@ -910,7 +1001,7 @@ fn prepare(f: &Frame, dedup: bool) -> Result<(Prepared, Option<Vec<usize>>), Str
             tf: tf.to_vec(),
             ci,
             cf,
-            counts,
+            extra,
         },
         scatter,
     ))
@@ -962,8 +1053,8 @@ fn finish(c: usize, scatter: Option<&[usize]>, raw: Raw) -> Result<Output, Strin
 }
 
 /// One frame through tract (privileged features zeroed).
-fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
-    let (p, scatter) = prepare(f, dedup)?;
+fn eval_tract(plan: &Plan, f: &Frame, sig: Signature) -> Result<Output, String> {
+    let (p, scatter) = prepare(f, sig)?;
     let Prepared {
         s,
         c,
@@ -972,7 +1063,7 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
         tf,
         ci,
         cf,
-        counts,
+        extra,
     } = p;
     let e = |e: tract_ndarray::ShapeError| e.to_string();
     let mut inputs: TVec<TValue> = tvec!(
@@ -998,8 +1089,13 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
             .into_tensor()
             .into(),
     );
-    if let Some(counts) = counts {
-        inputs.push(tract_ndarray::Array1::from(counts).into_tensor().into());
+    for (shape, values) in extra {
+        inputs.push(
+            tract_ndarray::ArrayD::from_shape_vec(shape, values)
+                .map_err(e)?
+                .into_tensor()
+                .into(),
+        );
     }
     let out = plan.run(inputs).map_err(|e| format!("{e:#}"))?;
     let view = |i: usize| -> Result<Vec<f32>, String> {
@@ -1019,6 +1115,10 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
     };
     finish(c, scatter.as_deref(), raw)
 }
+
+#[cfg(test)]
+#[path = "../tests/support/signature_onnx.rs"]
+mod signature_onnx;
 
 #[cfg(test)]
 mod dedup_tests {
@@ -1064,7 +1164,10 @@ mod dedup_tests {
         let mut m = TypedModel::default();
         let x = m.add_source("x", f32::fact([1])).unwrap();
         m.select_output_outlets(&[x]).unwrap();
-        let model = Model::with(Backend::Tract(m.into_runnable().unwrap(), false));
+        let model = Model::with(Backend::Tract(
+            m.into_runnable().unwrap(),
+            Signature::default(),
+        ));
         model.set_cache(true);
         model
     }
@@ -1202,6 +1305,120 @@ mod dedup_tests {
     }
 
     #[test]
+    fn signature_is_told_by_input_names() {
+        let base = [
+            "header",
+            "tok_ints",
+            "tok_feats",
+            "tok_priv",
+            "cand_ints",
+            "cand_feats",
+        ];
+        let of = |rest: &[&str]| Signature::of(&[base.as_slice(), rest].concat());
+        let sig = |dedup, domain_calc, tactical_calc| Signature {
+            dedup,
+            domain_calc,
+            tactical_calc,
+        };
+        assert_eq!(of(&[]), Ok(sig(false, false, false)));
+        assert_eq!(of(&["cand_mult"]), Ok(sig(true, false, false)));
+        assert_eq!(
+            of(&["cand_mult", "glob_dc", "cand_dc"]),
+            Ok(sig(true, true, false))
+        );
+        assert_eq!(
+            of(&["cand_mult", "glob_tc", "cand_tc"]),
+            Ok(sig(true, false, true))
+        );
+        assert_eq!(
+            of(&["cand_mult", "glob_dc", "cand_dc", "glob_tc", "cand_tc"]),
+            Ok(sig(true, true, true))
+        );
+        for bad in [
+            &["other"][..],
+            &["cand_mult", "glob_dc"],
+            &["cand_mult", "cand_dc", "glob_dc"],
+            &["cand_mult", "glob_tc", "cand_tc", "glob_dc", "cand_dc"],
+            &["glob_dc", "cand_dc", "cand_mult"],
+        ] {
+            assert!(of(bad).is_err(), "{bad:?}");
+        }
+        assert!(Signature::of(&base[..5]).is_err());
+    }
+
+    #[test]
+    fn prepare_appends_the_calculator_rows_of_the_representatives() {
+        let mut f = tagged_frame(0);
+        f.xg = (0..tac::GLOB).map(|i| i as f32).collect();
+        f.xc = (0..2 * tac::CAND).map(|i| 100.0 + i as f32).collect();
+        let all = Signature {
+            dedup: true,
+            domain_calc: true,
+            tactical_calc: true,
+        };
+        // The two candidates are one class: the first one's rows.
+        let (p, scatter) = prepare(&f, all).unwrap();
+        assert_eq!((p.c, scatter), (1, Some(vec![0, 0])));
+        let shapes: Vec<_> = p.extra.iter().map(|(shape, _)| shape.clone()).collect();
+        assert_eq!(
+            shapes,
+            [
+                vec![1],
+                vec![GLOB_DC],
+                vec![1, CAND_DC],
+                vec![tac::GLOB],
+                vec![1, tac::CAND]
+            ]
+        );
+        assert_eq!(p.extra[0].1, [2.0]);
+        assert_eq!(p.extra[3].1, f.xg);
+        assert_eq!(p.extra[4].1, f.xc[..tac::CAND]);
+        // A v3 signature takes the class sizes alone, the block or not.
+        let v3 = Signature {
+            dedup: true,
+            ..Signature::default()
+        };
+        assert_eq!(prepare(&f, v3).unwrap().0.extra, [(vec![1], vec![2.0])]);
+        assert!(prepare(&f, Signature::default())
+            .unwrap()
+            .0
+            .extra
+            .is_empty());
+        f.xg.clear();
+        f.xc.clear();
+        assert_eq!(prepare(&f, v3).unwrap().0.extra.len(), 1);
+        assert!(prepare(&f, all).err().unwrap().contains("tactical block"));
+    }
+
+    /// ONNX Runtime given up mid-run: tract reads the same file the same way.
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH"]
+    fn a_model_fallen_back_to_tract_keeps_its_signature() {
+        let file = signature_onnx::write(signature_onnx::Graph::DcTc);
+        let model = Model::load_ort(file.path(), ort_rt::Ep::Cpu).unwrap();
+        model.set_cache(false);
+        let mut f = tagged_frame(0);
+        f.header[0] = obs::FORMAT_VERSION;
+        f.xg = vec![0.25; tac::GLOB];
+        f.xc = vec![0.5; 2 * tac::CAND];
+        let want = model.eval(&f).unwrap();
+        let Backend::Ort(o) = &model.backend else {
+            panic!("not on ONNX Runtime")
+        };
+        let sig = o.ort.sig;
+        o.failed.set("forced".into()).unwrap();
+        let got = model.eval(&f).unwrap();
+        assert_eq!(model.backend(), "tract");
+        assert!(model.tactical_calc());
+        assert_eq!(o.tract.get().unwrap().as_ref().unwrap().1, sig);
+        assert!(sig.domain_calc && sig.tactical_calc && sig.dedup);
+        for (a, b) in want.logits.iter().zip(&got.logits) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        assert!((want.value - got.value).abs() < 1e-5);
+    }
+
+    #[test]
     fn class_keys_and_multiplicities() {
         let ti = [1, 2, 0, -1, 4, 1, 2, 0, -1, 4, 5, 6, 0, 0, 7, 5, 6, 0, 1, 8];
         let tf = [0.; 4 * obs::TOK_FEATS];
@@ -1250,7 +1467,7 @@ mod dedup_tests {
             f.tf = floats("tok_feats");
             f.ci = ints("cand_ints");
             f.cf = floats("cand_feats");
-            if matches!(&model.backend, Backend::Tract(_, true)) {
+            if matches!(&model.backend, Backend::Tract(_, sig) if sig.dedup) {
                 let cls = candidate_classes(&f.ti, &f.tf, &f.ci, &f.cf);
                 assert_eq!(
                     cls.scatter,
