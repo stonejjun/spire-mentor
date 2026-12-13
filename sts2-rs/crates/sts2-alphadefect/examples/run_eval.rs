@@ -164,6 +164,7 @@ use sts2_alphadefect::model::Model;
 use sts2_alphadefect::ooc_search;
 use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
+use sts2_core::CharacterId;
 use sts2_core::GameMode;
 use sts2_core::GameVersion;
 
@@ -255,6 +256,8 @@ struct Args {
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
+    /// `--character fool|ironclad`: playable character (default: `Fool`).
+    character: CharacterId,
     /// `--telemetry`: the record's `telemetry` object.
     telemetry: bool,
     /// `--record-actions`: the record's `actions` tape.
@@ -285,7 +288,7 @@ fn usage() -> ! {
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-f48-worlds 0] [--ad-f48-z 3.0] [--ad-f48-mode paired-t|union] [--ad-f48-skip-z 0] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
+         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--character fool|ironclad] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -350,6 +353,7 @@ fn parse_from(v: Vec<String>) -> Args {
         },
         game_version: GameVersion::V0_115_0,
         game_mode: GameMode::Standard,
+        character: CharacterId::Fool,
         telemetry: false,
         record_actions: false,
         ooc: None,
@@ -597,6 +601,13 @@ fn parse_from(v: Vec<String>) -> Args {
                 a.game_mode = GameMode::Dread;
                 i += 1;
                 continue;
+            }
+            "--character" => {
+                let c = next().to_ascii_uppercase();
+                a.character = match Host::parse_character(&c) {
+                    Some(ch @ (CharacterId::Fool | CharacterId::Ironclad)) => ch,
+                    _ => usage(),
+                }
             }
             "--telemetry" => {
                 a.telemetry = true;
@@ -956,7 +967,8 @@ fn play_run(
         loop_cut: true,
         route_summary: true,
     };
-    let (mut host, mut rm) = match Host::new_run_after_mode(carry.clone(), &cfg, args.game_mode) {
+    let (mut host, mut rm) =
+        match Host::new_run_for_character(carry.clone(), &cfg, args.character, args.game_mode) {
         Ok(x) => x,
         Err(e) => return json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1, "err": e}),
     };
@@ -2018,6 +2030,9 @@ fn run_record(
     if !args.game_mode.is_default() {
         rec["game_mode"] = json!(args.game_mode.as_str());
         rec["vocab_missing"] = json!(fool_alphadefect_adapter::obs::vocab::missing_keys());
+    }
+    if args.character != CharacterId::Fool {
+        rec["character"] = json!(format!("{:?}", args.character).to_ascii_uppercase());
     }
     if let Some(path) = &args.fight_net {
         let cfg = &args.net_cfg;

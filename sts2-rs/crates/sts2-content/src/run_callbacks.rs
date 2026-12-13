@@ -1115,11 +1115,12 @@ pub fn enter_combat_for_encounter(
         .zip(hps)
         .map(|(&(kind, args), hp)| (kind, args, hp))
         .collect();
-    Some(crate::run_bridge::enter_combat_from_roster_in_slots(
+    Some(crate::run_bridge::enter_combat_from_roster_for_encounter(
         rs,
         &roster,
         enc.member_slots_in(rs.game_mode),
         room_type,
+        sts2_core::run_room_gen::encounter_is_weak(enc.id),
     ))
 }
 

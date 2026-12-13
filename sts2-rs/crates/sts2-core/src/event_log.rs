@@ -230,6 +230,10 @@ pub enum EventLogEntry {
         card: CardId,
         /// Upgrade level of the played instance.
         upgraded: bool,
+        /// C# `CardPlayFinishedEntry.WasEthereal`: whether the played card
+        /// instance was Ethereal at play time (static keyword, per-instance
+        /// `EtherealThisCombat`, or `Hex` affliction).
+        was_ethereal: bool,
     },
     /// C# `MonsterPerformedMoveEntry`.
     MonsterMove {
@@ -939,6 +943,7 @@ mod tests {
             EventLogEntry::CardPlayFinished {
                 card: CardId::StrikeIronclad,
                 upgraded: false,
+                was_ethereal: false,
             },
         );
         push(&mut l, hit_on(4));
@@ -986,6 +991,7 @@ mod tests {
             EventLogEntry::CardPlayFinished {
                 card: CardId::Anger,
                 upgraded: false,
+                was_ethereal: false,
             },
         );
         push(&mut l, hit_on(4));

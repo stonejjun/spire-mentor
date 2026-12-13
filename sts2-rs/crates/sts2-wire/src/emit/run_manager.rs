@@ -1520,7 +1520,7 @@ pub fn event_row_to_value(row: &EventLogRow, character: Option<CharacterId>) -> 
             set(&mut d, "auto_played", auto_played);
             set(&mut d, "target", target);
         }
-        E::CardPlayFinished { card, upgraded } => {
+        E::CardPlayFinished { card, upgraded, .. } => {
             set(&mut d, "kind", "card_play_finished");
             set(&mut d, "card", card.to_python_name());
             set(&mut d, "upgraded", upgraded);

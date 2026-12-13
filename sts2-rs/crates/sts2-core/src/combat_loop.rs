@@ -3901,6 +3901,25 @@ pub const fn has_turn_end_in_hand_effect(id: cards::CardId) -> bool {
     )
 }
 
+/// True if `card` is Ethereal in `state` right now (static/override keyword,
+/// per-instance `EtherealThisCombat`, or `Hex` + `Hexed` affliction).
+#[must_use]
+pub fn card_is_ethereal_in_combat(state: &CombatState, card: &crate::Card) -> bool {
+    if crate::card_effects::card_ethereal_inst(card)
+        || card.combat_var(crate::cards::VarKey::EtherealThisCombat) != 0
+    {
+        return true;
+    }
+    let player_has_hex = state.powers.present_kinds().contains(crate::PowerKind::Hex)
+        && state.player.powers.iter().any(|puid| {
+            state
+                .powers
+                .get_by_id(puid.0)
+                .is_some_and(|p| p.kind == crate::PowerKind::Hex && p.amount > 0)
+        });
+    player_has_hex && card_is_hexed(card)
+}
+
 /// Run the player end-turn phase 2: resolve end-of-turn hand
 /// (ethereal expel + retain + flush) + per-pile `end_of_turn_cleanup`
 /// + fire `after_turn_end(PLAYER)` + final combat-end check.
@@ -11481,11 +11500,13 @@ fn play_tail_head(state: &mut CombatState, fin: &mut CardPlayFinish) -> crate::e
                     .saturating_add(1);
                 // Event log (C# `CardPlayFinishedEntry`), which also closes this play's
                 // source frame — see the auto-play twin in `finish_auto_played_card`.
+                let was_ethereal = card_is_ethereal_in_combat(state, card);
                 crate::event_log::record(
                     state,
                     crate::event_log::EventLogEntry::CardPlayFinished {
                         card: card.card_id,
                         upgraded: card.upgraded,
+                        was_ethereal,
                     },
                 );
 
@@ -14523,11 +14544,13 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
             // reclaims attribution for anything it dispatches next.
             {
                 let up = state.cards[top_idx].upgraded;
+                let was_ethereal = card_is_ethereal_in_combat(state, &state.cards[top_idx]);
                 crate::event_log::record(
                     state,
                     crate::event_log::EventLogEntry::CardPlayFinished {
                         card: top_card_id,
                         upgraded: up,
+                        was_ethereal,
                     },
                 );
             }
