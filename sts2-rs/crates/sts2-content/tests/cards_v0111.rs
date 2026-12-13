@@ -2469,6 +2469,33 @@ fn dodge_and_roll_leaves_a_zero_block_next_turn_from_a_fractional_block() {
     }
 }
 
+/// A second one applies 0 onto the held 0: `ModifyAmount` leaves 0 and
+/// `ShouldRemoveDueToAmount` takes the power away, and a third applies it again
+/// (lockstep Silent 4175 v0.114.0). Only the Silent's game follows that: the
+/// Fool's trajectories are frozen, so there the first one stays.
+#[test]
+fn a_second_fractional_dodge_and_roll_removes_the_zero_power() {
+    for (character, want) in [
+        (CharacterId::Silent, [1, 0, 1]),
+        (CharacterId::Fool, [1, 1, 1]),
+    ] {
+        let mut state = fresh(GameVersion::V0_114_0, character);
+        state.player.energy = 9;
+        add_player_power(&mut state, 60, PowerKind::Dexterity, -3);
+        add_player_power(&mut state, 61, PowerKind::Frail, 2);
+        let held = want.map(|_| {
+            let i = push_hand(&mut state, CardId::DodgeAndRoll, false);
+            let _ = sts2_core::combat_loop::play_card(&mut state, i, None);
+            state
+                .powers
+                .iter()
+                .filter(|p| p.kind == PowerKind::BlockNextTurn)
+                .count()
+        });
+        assert_eq!(held, want, "{character:?}");
+    }
+}
+
 /// Nightmare stores `card.CreateClone()` at select time
 /// (NightmarePower.SetSelectedCard), which copies the picked card's
 /// single-turn Retain. The stored clone is in no pile, so the flush's

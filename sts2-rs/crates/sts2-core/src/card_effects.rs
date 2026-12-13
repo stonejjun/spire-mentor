@@ -652,13 +652,24 @@ pub fn apply_truncated_zero_power_to_player(state: &mut CombatState, kind: Power
     let Some(creature_idx) = state.creatures.iter().position(|c| c.id == player_uid.0) else {
         return;
     };
-    let has = state.creatures[creature_idx].powers.iter().any(|puid| {
-        state
-            .powers
-            .get_by_id(puid.0)
-            .is_some_and(|p| p.kind == kind)
-    });
-    if has || crate::combat_loop::combat_is_ending(state) {
+    let held = state.creatures[creature_idx]
+        .powers
+        .iter()
+        .filter_map(|puid| state.powers.get_by_id(puid.0))
+        .find(|p| p.kind == kind)
+        .map(|p| (p.id, p.amount));
+    if held.is_some() || crate::combat_loop::combat_is_ending(state) {
+        // `ModifyAmount` onto a 0-amount instance leaves it at 0 and removes it
+        // (`ShouldRemoveDueToAmount`): a second Dodge and Roll at Dexterity -3 and
+        // Frail takes the first one's empty Block Next Turn away (lockstep Silent
+        // 4175 v0.114.0). Gated to the Silent, like the Envenom fix in `damage`.
+        if let Some((pid, 0)) = held {
+            if state.player.character == Some(crate::potions::CharacterId::Silent)
+                && !crate::combat_loop::combat_is_ending(state)
+            {
+                state.drop_power(pid);
+            }
+        }
         return;
     }
     let next_id_raw = state
