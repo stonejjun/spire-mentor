@@ -1,6 +1,7 @@
-//! Whole-run evaluation: Fool A10 runs on the Rust engine, with
-//! the AlphaDefect model (v32260) answering every decision greedily, or
-//! Spire Mentor's combat search answering the fights of some rooms.
+//! Whole-run evaluation: A10 runs of the Fool (or the Silent, `--character`)
+//! on the Rust engine, with the AlphaDefect model (v32260) answering every
+//! decision greedily, or Spire Mentor's combat search answering the fights of
+//! some rooms.
 //!
 //! The run is the AlphaDefect host's ([`Host`], as in lockstep and the
 //! fidelity check: the C# reference host's candidate lists, `stall_turns`
@@ -27,6 +28,12 @@
 //! runs are played on. Every baseline before the v0.115.0 port was measured on
 //! v0.114.0, which `--game-version v0.114.0` reproduces; a record of a later
 //! build carries `game_version`.
+//!
+//! `--character fool|silent` (any case; the default is the Fool): whose runs
+//! are played. A record of another character than the Fool carries
+//! `character`. The frames are format 27 for both, so any model of that format
+//! reads them; a Fool model plays the Silent badly but soundly. The rules and
+//! the searches walk copies of the run and play the same character.
 //!
 //! `--ad` (greedy mode): AlphaDefect's tree search in the `--rooms` fights.
 //! `--ad-boss-sims` / `--ad-boss-k` give boss fights their own simulations
@@ -65,8 +72,9 @@
 //!
 //! `--record-actions`: each run's record gets its `actions` tape, the
 //! candidate index of every step (`Host::step`'s argument), which
-//! `sts2-wasm`'s `replay_run_json` replays, and the `engine` source hashes
-//! it holds for.
+//! `sts2-wasm`'s `replay_run_json` replays (a Fool's; it
+//! drives the Silent on the engine's own action lists, not this host's), and
+//! the `engine` source hashes it holds for.
 //!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
@@ -164,6 +172,7 @@ use sts2_alphadefect::model::Model;
 use sts2_alphadefect::ooc_search;
 use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
+use sts2_core::potions::CharacterId;
 use sts2_core::GameMode;
 use sts2_core::GameVersion;
 
@@ -255,6 +264,8 @@ struct Args {
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
+    /// `--character fool|silent`: whose runs are played.
+    character: CharacterId,
     /// `--telemetry`: the record's `telemetry` object.
     telemetry: bool,
     /// `--record-actions`: the record's `actions` tape.
@@ -285,7 +296,7 @@ fn usage() -> ! {
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-f48-worlds 0] [--ad-f48-z 3.0] [--ad-f48-mode paired-t|union] [--ad-f48-skip-z 0] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
+         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--character fool|silent] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -350,6 +361,7 @@ fn parse_from(v: Vec<String>) -> Args {
         },
         game_version: GameVersion::V0_115_0,
         game_mode: GameMode::Standard,
+        character: CharacterId::Fool,
         telemetry: false,
         record_actions: false,
         ooc: None,
@@ -593,6 +605,9 @@ fn parse_from(v: Vec<String>) -> Args {
                     _ => usage(),
                 }
             }
+            "--character" => {
+                a.character = character(&next()).unwrap_or_else(|| usage());
+            }
             "--dread" => {
                 a.game_mode = GameMode::Dread;
                 i += 1;
@@ -662,6 +677,19 @@ fn parse_from(v: Vec<String>) -> Args {
         usage();
     }
     a
+}
+
+/// The `--character` value, in any case: the characters the host plays.
+fn character(name: &str) -> Option<CharacterId> {
+    fool_alphadefect_adapter::host::character(&name.to_uppercase())
+}
+
+/// The protocol's name of a `--character`.
+fn character_key(c: CharacterId) -> &'static str {
+    match c {
+        CharacterId::Silent => "SILENT",
+        _ => "FOOL",
+    }
 }
 
 /// A combat action as `(kind, index, target)`: the host's candidates and
@@ -761,7 +789,7 @@ fn search_pick(
         "room_type": room,
         "act": rs.act_index,
         "run_state": {
-            "character": "FOOL",
+            "character": character_key(args.character),
             "ascension": rs.ascension_level,
             "is_last_act": rs.is_last_act(),
             "awaiting_second_boss": rs.awaiting_second_boss(),
@@ -956,7 +984,7 @@ fn play_run(
         loop_cut: true,
         route_summary: true,
     };
-    let (mut host, mut rm) = match Host::new_run_after_mode(carry.clone(), &cfg, args.game_mode) {
+    let (mut host, mut rm) = match Host::new_run_as(carry.clone(), &cfg, args.game_mode, args.character) {
         Ok(x) => x,
         Err(e) => return json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1, "err": e}),
     };
@@ -2013,6 +2041,10 @@ fn run_record(
     if args.game_version != GameVersion::V0_114_0 {
         rec["game_version"] = json!(args.game_version.as_str());
     }
+    // Whose run it was, if not the Fool's; the Fool's rows are unchanged.
+    if args.character != CharacterId::Fool {
+        rec["character"] = json!(character_key(args.character));
+    }
     // A non-default mode is recorded with the vocabulary keys the encoder has missed
     // so far in this process (header 14 counts them); standard rows are unchanged.
     if !args.game_mode.is_default() {
@@ -2162,6 +2194,25 @@ mod tests {
         assert!(p.telemetry && p.ad && p.game_mode == GameMode::Dread);
     }
 
+    #[test]
+    fn the_character_is_the_fool_unless_asked() {
+        assert_eq!(parse("--ad --dread").character, CharacterId::Fool);
+        for (name, want) in [
+            ("fool", CharacterId::Fool),
+            ("FOOL", CharacterId::Fool),
+            ("silent", CharacterId::Silent),
+            ("Silent", CharacterId::Silent),
+        ] {
+            let p = parse(&format!("--character {name} --dread --telemetry"));
+            assert_eq!(p.character, want, "{name}");
+            assert!(p.telemetry && p.game_mode == GameMode::Dread);
+            assert!(character_key(p.character).eq_ignore_ascii_case(name));
+        }
+        for name in ["ironclad", "defect", ""] {
+            assert!(character(name).is_none(), "{name}");
+        }
+    }
+
     /// The AD search's worlds are copies of the run: a Dread run's worlds are
     /// Dread, with the fight's dominion.
     #[test]
@@ -2200,7 +2251,7 @@ mod tests {
 
     /// With the tactical switch on the run's latches, every observed frame
     /// carries the block, in a fight and out of one, and so do the frames of
-    /// the search worlds copied from the host.
+    /// the search worlds copied from the host. Both characters.
     #[test]
     fn tactical_runs_and_their_ad_worlds_carry_the_block() {
         use sts2_alphadefect::ad_search::Worlds as _;
@@ -2217,11 +2268,13 @@ mod tests {
         let whole = |f: &fool_alphadefect_adapter::obs::Frame| {
             f.xg.len() == tac::GLOB && f.xc.len() == f.num_cands() * tac::CAND
         };
-        for on in [false, true] {
+        let cases = [CharacterId::Fool, CharacterId::Silent];
+        for (who, on) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let mut carry = ObsState::default();
             carry.set_tactical(on);
             let (mut host, mut rm) =
-                Host::new_run_after_mode(carry, &cfg, GameMode::Dread).expect("a run");
+                Host::new_run_as(carry, &cfg, GameMode::Dread, who).expect("a run");
+            assert_eq!(rm.run_state.character_id, who);
             let mut stepped = false;
             let mut out_of_fight = 0;
             for _ in 0..200 {
@@ -2243,6 +2296,8 @@ mod tests {
             let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
             let mut w = ws.start(1, 0).expect("a world");
             for _ in 0..6 {
+                let (_, world) = ws.host_rm(&w);
+                assert_eq!(world.run_state.character_id, who);
                 let f = ws.frame(&w);
                 if on {
                     assert!(whole(f), "a search frame without the block");

@@ -109,6 +109,46 @@ fn tract_reads_the_inputs_the_export_names() {
     check_dc_tc(&Model::open("tract", dc_tc.path()).expect("dc tc"));
 }
 
+/// Whole Silent runs through a model that reads both calculators: every frame
+/// is taken, and what comes back is finite.
+#[test]
+fn a_silent_runs_frames_feed_both_calculators() {
+    use fool_alphadefect_adapter::{obs::ObsState, Host, RunConfig};
+    use sts2_core::{potions::CharacterId, GameMode, GameVersion};
+    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_115_0);
+    sts2_core::event_log::arm_new_combats(true);
+    let file = signature_onnx::write(Graph::DcTc);
+    let model = Model::open("tract", file.path()).expect("dc tc");
+    for mode in [GameMode::Standard, GameMode::Dread] {
+        let mut carry = ObsState::default();
+        carry.set_tactical(model.tactical_calc());
+        let cfg = RunConfig {
+            seed: "SILENTDCTC".into(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let (mut host, mut rm) =
+            Host::new_run_as(carry, &cfg, mode, CharacterId::Silent).expect("a run");
+        let (mut fights, mut stepped) = (0, false);
+        for k in 0..600usize {
+            let f = host.observe(&mut rm, stepped).expect("a frame");
+            let n = f.choices.len();
+            if n == 0 || f.frame.header[4] != 0 {
+                break;
+            }
+            let o = model.eval(&f.frame).expect("eval");
+            assert_eq!(o.logits.len(), n);
+            assert!(o.value.is_finite() && o.logits.iter().chain(&o.aux).all(|x| x.is_finite()));
+            fights += usize::from(f.kind == "Combat");
+            host.step(&mut rm, (k * 7 + 3) % n).expect("a step");
+            stepped = true;
+        }
+        assert!(fights > 20, "{mode:?}: {fights} fight decisions");
+    }
+}
+
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH"]
 fn ort_reads_the_inputs_the_export_names() {
