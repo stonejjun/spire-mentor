@@ -2697,6 +2697,24 @@ fn paels_blood_adds_one_to_hand_draw_every_round() {
     );
 }
 
+/// A first turn that stops on a pick: the stars are there at the pick, and the
+/// put-off side-turn-start walk does not grant them again.
+#[test]
+#[serial_test::serial(global_registry)]
+fn divine_right_grants_once_when_the_walk_is_put_off() {
+    ensure_installed();
+    let mut state = fresh_state_with_player(80, 80);
+    state.round = 1;
+    state.side = Side::Player;
+    give_player_relic(&mut state, RelicKind::DivineRight);
+    divine_right_before_deferred_side_start(&mut state);
+    assert_eq!(state.player.stars, 3);
+    divine_right_before_deferred_side_start(&mut state);
+    assert_eq!(state.player.stars, 3, "a second pick of the turn");
+    let _ = dispatch_after_side_turn_start(&mut state, Side::Player);
+    assert_eq!(state.player.stars, 3, "the walk");
+}
+
 #[test]
 #[serial_test::serial(global_registry)]
 fn divine_right_grants_three_stars_round_1() {
@@ -8659,6 +8677,52 @@ fn galactic_dust_multi_trigger_single_big_spend() {
     let _ = dispatch_on_stars_spent(&mut state, &crate::hooks::StarsSpentCtx { amount: 25 });
     assert_eq!(state.player.block, 20, "two triggers from single spend");
     assert_eq!(galactic_dust_counter(&state), 5, "remainder retained");
+}
+
+/// C# `GalacticDust.AfterStarsSpent` gains `StarsSpent / 10 * 10` block in one
+/// call. The Regent's fights follow it (Juggernaut hits once); the other
+/// characters' keep one gain per ten stars.
+#[test]
+#[serial_test::serial(global_registry)]
+fn galactic_dust_gains_the_regents_block_at_once() {
+    ensure_installed();
+    use crate::potions::CharacterId;
+    for (who, hits) in [(CharacterId::Regent, 1), (CharacterId::Fool, 2)] {
+        let mut state = fresh_state_with_player(70, 70);
+        state.player.character = Some(who);
+        let foe = push_enemy(&mut state, 9, 50);
+        let me = state.player.creature_uid.expect("a seated player");
+        crate::card_effects::apply_power_to_creature(&mut state, me, PowerKind::Juggernaut, 5);
+        install_galactic_dust(&mut state);
+        let _ = dispatch_on_stars_spent(&mut state, &crate::hooks::StarsSpentCtx { amount: 25 });
+        assert_eq!((state.player.block, galactic_dust_counter(&state)), (20, 5));
+        let hp = state.creatures.iter().find(|c| c.id == foe.0).unwrap().current_hp;
+        assert_eq!(hp, 50 - 5 * hits, "{who:?}");
+    }
+}
+
+/// A card that kills its player is not counted by the Regent's relics (C#
+/// `Player.IsActiveForHooks`). The other characters' count stays.
+#[test]
+#[serial_test::serial(global_registry)]
+fn a_dead_regents_relics_do_not_count_the_card() {
+    ensure_installed();
+    use crate::potions::CharacterId;
+    for (who, hp, count) in [
+        (CharacterId::Regent, 70, 1),
+        (CharacterId::Regent, 0, 0),
+        (CharacterId::Silent, 0, 1),
+    ] {
+        let mut state = fresh_state_with_player(70, hp);
+        state.player.character = Some(who);
+        give_player_relic(&mut state, RelicKind::Shuriken);
+        let uid = push_card(&mut state, 80, crate::cards::CardType::Attack);
+        let _ = dispatch_after_card_played(&mut state, &make_card_ctx(uid));
+        assert_eq!(state.relics[0].counter, count, "{who:?} at {hp} hp");
+        state.relics[0].counter = 0;
+        let _ = dispatch_after_card_played_from(&mut state, &make_card_ctx(uid), 0, |_| false);
+        assert_eq!(state.relics[0].counter, count, "{who:?} at {hp} hp, resumable walk");
+    }
 }
 
 #[test]

@@ -102,13 +102,37 @@ pub struct CombatObsShadow {
     /// combat end, so the run counter during the fight is the entry value.
     /// Refreshed only while an Ember Tea is held (the only time it is read).
     pub ember_tea_granted: bool,
+    /// Stars gained this combat (C# `StarsModifiedEntry` with a positive
+    /// amount). The three star tallies are kept for the Regent only: the
+    /// other characters' frames sample the star count instead.
+    pub stars_gained: i32,
+    /// Stars lost this combat (negative `StarsModifiedEntry` amounts).
+    pub stars_lost: i32,
+    /// Stars lost since the current player turn started.
+    pub stars_lost_this_turn: i32,
+    /// The Regent's once-a-turn relics already used in the turn the player
+    /// died in ([`MINI_REGENT_USED`], [`REGALITE_USED`], [`MUSIC_BOX_USED`]). A lost fight has no
+    /// `AfterCombatEnd` in C#, so the final screen still shows them used,
+    /// while the engine re-arms their counters.
+    pub used_at_death: u8,
 }
+
+/// [`CombatObsShadow::used_at_death`]: Mini Regent.
+pub const MINI_REGENT_USED: u8 = 1;
+/// [`CombatObsShadow::used_at_death`]: Regalite.
+pub const REGALITE_USED: u8 = 2;
+/// [`CombatObsShadow::used_at_death`]: Music Box (the low bit of its counter).
+pub const MUSIC_BOX_USED: u8 = 4;
 
 impl Default for CombatObsShadow {
     fn default() -> Self {
         Self {
             permafrost_used: false,
             ember_tea_granted: true,
+            stars_gained: 0,
+            stars_lost: 0,
+            stars_lost_this_turn: 0,
+            used_at_death: 0,
         }
     }
 }
@@ -123,6 +147,41 @@ impl CombatObsShadow {
     /// from earlier combats, before its first decision point.
     pub fn carry_in(&mut self, run: &RunObsShadow) {
         self.permafrost_used = run.permafrost_used;
+    }
+
+    /// Tally a change of the Regent's star count (C# `StarsModified`).
+    pub(crate) fn note_stars(&mut self, delta: i32) {
+        if delta > 0 {
+            self.stars_gained = self.stars_gained.saturating_add(delta);
+        } else {
+            let lost = delta.saturating_neg();
+            self.stars_lost = self.stars_lost.saturating_add(lost);
+            self.stars_lost_this_turn = self.stars_lost_this_turn.saturating_add(lost);
+        }
+    }
+
+    /// Keep what a lost fight's teardown is about to clear (the Regent only).
+    pub(crate) fn note_death(c: &mut CombatState) {
+        // `|=`: a later end-of-fight check finds the counters already re-armed.
+        c.obs_shadow.used_at_death |= Self::used_this_turn(c);
+    }
+
+    /// The Regent's once-a-turn relics whose latch is set now
+    /// ([`MINI_REGENT_USED`], [`REGALITE_USED`], [`MUSIC_BOX_USED`]); 0 for the
+    /// other characters.
+    #[must_use]
+    pub fn used_this_turn(c: &CombatState) -> u8 {
+        if c.player.character != Some(crate::potions::CharacterId::Regent) {
+            return 0;
+        }
+        c.relics.iter().filter(|r| r.counter != 0).fold(0, |used, r| {
+            used | match r.kind {
+                RelicKind::MiniRegent => MINI_REGENT_USED,
+                RelicKind::Regalite => REGALITE_USED,
+                RelicKind::MusicBox if r.counter & 1 == 1 => MUSIC_BOX_USED,
+                _ => 0,
+            }
+        })
     }
 
     /// Record the values the player sees at a combat decision point of the
@@ -171,6 +230,70 @@ impl CombatObsShadow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a lost fight's last screen shows: the relics used that turn, kept
+    /// though a later check finds their counters re-armed.
+    #[test]
+    fn the_regents_used_relics_outlive_the_fights_teardown() {
+        use crate::potions::CharacterId;
+        let mut c = CombatState::default();
+        c.player.character = Some(CharacterId::Regent);
+        for (id, kind) in [(1, RelicKind::Regalite), (2, RelicKind::MusicBox)] {
+            c.relics.push(crate::Relic {
+                id: core::num::NonZeroU32::new(id).unwrap(),
+                kind,
+                counter: 1,
+                is_wax: false,
+                is_melted: false,
+            });
+        }
+        assert_eq!(CombatObsShadow::used_this_turn(&c), REGALITE_USED | MUSIC_BOX_USED);
+        CombatObsShadow::note_death(&mut c);
+        for r in &mut c.relics {
+            r.counter = 0;
+        }
+        CombatObsShadow::note_death(&mut c);
+        assert_eq!(c.obs_shadow.used_at_death, REGALITE_USED | MUSIC_BOX_USED);
+        c.player.character = Some(CharacterId::Silent);
+        for r in &mut c.relics {
+            r.counter = 1;
+        }
+        assert_eq!(CombatObsShadow::used_this_turn(&c), 0);
+    }
+
+    /// C#'s star count is an `int`: The Sealed Throne passes 127 in a long fight.
+    #[test]
+    fn stars_count_past_an_i8() {
+        let mut c = CombatState::default();
+        c.gain_stars(126);
+        c.gain_stars(4);
+        assert_eq!(c.player.stars, 130);
+        let more = crate::hashing::state_hash(&c);
+        assert_eq!(c.spend_stars(2), 2);
+        assert_eq!(c.player.stars, 128);
+        assert_ne!(crate::hashing::state_hash(&c), more);
+        assert_eq!(c.spend_stars(999), 128);
+        assert_eq!(c.player.stars, 0);
+    }
+
+    #[test]
+    fn star_tallies_count_gains_and_losses_for_the_regent_only() {
+        use crate::potions::CharacterId;
+        let mut c = CombatState::default();
+        c.player.character = Some(CharacterId::Regent);
+        c.gain_stars(3);
+        c.gain_stars(0);
+        assert_eq!(c.spend_stars(2), 2);
+        // Only the stars held are lost.
+        assert_eq!(c.spend_stars(5), 1);
+        let s = c.obs_shadow;
+        assert_eq!((s.stars_gained, s.stars_lost, s.stars_lost_this_turn), (3, 3, 3));
+        let mut fool = CombatState::default();
+        fool.player.character = Some(CharacterId::Fool);
+        fool.gain_stars(3);
+        fool.spend_stars(2);
+        assert_eq!(fool.obs_shadow, CombatObsShadow::default());
+    }
 
     #[test]
     fn fresh_run_shows_turn_one() {

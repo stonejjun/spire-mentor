@@ -113,7 +113,7 @@ pub fn live_attack(
                 card.base_damage,
                 sts2_core::relic_effects::dispatch_modify_x_value(
                     state,
-                    i32::from(state.player.stars),
+                    state.player.stars,
                 ),
             ),
             // HeavenlyDrill.cs: `num = ResolveEnergyXValue(); if (num >=

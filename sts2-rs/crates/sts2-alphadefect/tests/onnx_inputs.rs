@@ -109,12 +109,21 @@ fn tract_reads_the_inputs_the_export_names() {
     check_dc_tc(&Model::open("tract", dc_tc.path()).expect("dc tc"));
 }
 
-/// Whole Silent runs through a model that reads both calculators: every frame
-/// is taken, and what comes back is finite.
 #[test]
 fn a_silent_runs_frames_feed_both_calculators() {
+    runs_feed_both_calculators(sts2_core::potions::CharacterId::Silent, "SILENTDCTC");
+}
+
+#[test]
+fn a_regents_runs_frames_feed_both_calculators() {
+    runs_feed_both_calculators(sts2_core::potions::CharacterId::Regent, "REGENTDCTC");
+}
+
+/// Whole runs through a model that reads both calculators: every frame is
+/// taken, and what comes back is finite.
+fn runs_feed_both_calculators(who: sts2_core::potions::CharacterId, seed: &str) {
     use fool_alphadefect_adapter::{obs::ObsState, Host, RunConfig};
-    use sts2_core::{potions::CharacterId, GameMode, GameVersion};
+    use sts2_core::{GameMode, GameVersion};
     let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_115_0);
     sts2_core::event_log::arm_new_combats(true);
     let file = signature_onnx::write(Graph::DcTc);
@@ -123,14 +132,14 @@ fn a_silent_runs_frames_feed_both_calculators() {
         let mut carry = ObsState::default();
         carry.set_tactical(model.tactical_calc());
         let cfg = RunConfig {
-            seed: "SILENTDCTC".into(),
+            seed: seed.into(),
             ascension: 10,
             stall_turns: 20,
             loop_cut: true,
             route_summary: true,
         };
         let (mut host, mut rm) =
-            Host::new_run_as(carry, &cfg, mode, CharacterId::Silent).expect("a run");
+            Host::new_run_as(carry, &cfg, mode, who).expect("a run");
         let (mut fights, mut stepped) = (0, false);
         for k in 0..600usize {
             let f = host.observe(&mut rm, stepped).expect("a frame");

@@ -1518,6 +1518,10 @@ fn quick_bounds(n: &CombatState, sure: &[CardUid]) -> Result<Vec<Taken>, String>
     let mut kills = Vec::new();
     let mut rich = n.clone();
     rich.player.energy = 99;
+    // The Regent's star costs: a star gained by another play can pay them.
+    if n.player.character == Some(sts2_core::potions::CharacterId::Regent) {
+        rich.player.stars = 99;
+    }
     let mut best: BTreeMap<CardUid, i32> = BTreeMap::new();
     let mut bounded = !rock;
     for (st, real) in [(n, true), (&rich, false)] {

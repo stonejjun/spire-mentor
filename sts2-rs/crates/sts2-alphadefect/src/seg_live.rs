@@ -413,7 +413,12 @@ pub fn fingerprint(s: &CombatState) -> u64 {
     pots.sort();
     pots.hash(&mut h);
     segment::features(s).hash(&mut h);
-    (s.round, s.player.energy, s.player.stars).hash(&mut h);
+    (s.round, s.player.energy).hash(&mut h);
+    // As the `i8` it was, so old position hashes hold.
+    match i8::try_from(s.player.stars) {
+        Ok(stars) => stars.hash(&mut h),
+        Err(_) => s.player.stars.hash(&mut h),
+    }
     for &u in &s.enemy_uids {
         if let Some(c) = sts2_core::creature_by_id(&s.creatures, u.0) {
             (c.current_hp, c.block).hash(&mut h);

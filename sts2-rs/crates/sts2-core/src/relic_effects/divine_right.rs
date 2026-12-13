@@ -3,7 +3,7 @@ use super::prelude::*;
 
 /// `DivineRight.after_side_turn_start` — `if side == PLAYER and
 /// round_number == 1: combat.gain_stars(owner, STARS=3)`
-/// (`starter.py:155-157`). `player.stars` is `i8`; we saturate.
+/// (`starter.py:155-157`).
 pub(crate) fn on_after_side_turn_start_divine_right(
     state: &mut CombatState,
     side: Side,
@@ -14,10 +14,37 @@ pub(crate) fn on_after_side_turn_start_divine_right(
     if !player_owns_relic(state, crate::RelicKind::DivineRight) {
         return EffectResult::NotImplemented;
     }
+    if set_granted(state, 0) {
+        return EffectResult::NotImplemented;
+    }
     // `PlayerCmd.GainStars`: tallies `stars_gained_this_turn` (Radiate) and
     // fires `Hook.AfterStarsGained` (Black Hole).
     state.gain_stars(3);
     EffectResult::Resolved
+}
+
+/// The relic's counter marks stars already granted ahead of the walk. Sets it
+/// and returns whether it was set before.
+fn set_granted(state: &mut CombatState, to: i32) -> bool {
+    state
+        .relics
+        .iter_mut()
+        .find(|r| r.kind == crate::RelicKind::DivineRight && !r.is_melted)
+        .is_some_and(|r| core::mem::replace(&mut r.counter, to) != 0)
+}
+
+/// C# `DivineRight.AfterRoomEntered` (both builds) runs before the first turn,
+/// while this engine grants the stars in the `after_side_turn_start` walk. The
+/// two differ only when the first turn's setup stops on a pick and the host
+/// puts that walk off until after it: grant them at the pick, once.
+pub(crate) fn divine_right_before_deferred_side_start(state: &mut CombatState) {
+    if state.side == Side::Player
+        && state.turn_number() == 1
+        && player_owns_relic(state, crate::RelicKind::DivineRight)
+        && !set_granted(state, 1)
+    {
+        state.gain_stars(3);
+    }
 }
 
 pub(crate) fn install() {

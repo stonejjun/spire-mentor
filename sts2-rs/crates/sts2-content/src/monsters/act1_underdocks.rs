@@ -1214,6 +1214,11 @@ fn living_fog_advanced_gas_effect(state: &mut CombatState, _owner: sts2_core::Cr
 /// Rats, Ovicopter eggs) are not performing a move, so they ARE removed and
 /// their slots do recycle — which is why those two use
 /// `CombatState::last_free_enemy_slot` and this does not.
+///
+/// From v0.114.0 at the latest the bomb's slot recycles too:
+/// `MonsterModel.PerformMove` removes a performer that died in its own move
+/// once the move is over. Only the Regent's fights follow that; the other
+/// characters' recorded games keep five bombs per combat.
 const LIVING_FOG_BOMB_SLOTS: usize = 5;
 
 /// BLOAT: spawn one `GasBomb` (C# `BloatAmount = 1`) running its own EXPLODE
@@ -1241,7 +1246,9 @@ const LIVING_FOG_BOMB_SLOTS: usize = 5;
 fn living_fog_bloat_effect(state: &mut CombatState, owner: sts2_core::CreatureUid) {
     // `GetNextSlot` returning "" makes `BloatMove` skip the spawn entirely
     // (`LivingFog.cs:91-97`). Counts the dead, per the slot-retention note on
-    // `LIVING_FOG_BOMB_SLOTS`.
+    // `LIVING_FOG_BOMB_SLOTS`. In the Regent's fights a dead bomb's slot is
+    // free again, as it is in v0.114.0 and v0.115.0.
+    let recycled = state.player.character == Some(sts2_core::potions::CharacterId::Regent);
     let bombs_placed = state
         .enemy_uids
         .iter()
@@ -1250,6 +1257,7 @@ fn living_fog_bloat_effect(state: &mut CombatState, owner: sts2_core::CreatureUi
                 .creatures
                 .iter()
                 .find(|c| c.id == u.0)
+                .filter(|c| !recycled || c.current_hp > 0)
                 .and_then(|c| c.species)
                 == Some(sts2_core::MonsterKind::GasBomb)
         })
@@ -4350,6 +4358,19 @@ mod tests {
             LIVING_FOG_BOMB_SLOTS + 1,
             "the 6th bloat finds no free slot and spawns nothing"
         );
+
+        // In the Regent's fights a bomb that blew up gives its slot back.
+        let bomb = state.enemy_uids[0].0;
+        state.creatures.iter_mut().find(|c| c.id == bomb).unwrap().current_hp = 0;
+        for (who, grown) in [
+            (sts2_core::potions::CharacterId::Silent, 0),
+            (sts2_core::potions::CharacterId::Regent, 1),
+        ] {
+            state.player.character = Some(who);
+            let before = state.enemy_uids.len();
+            living_fog_bloat_effect(&mut state, owner);
+            assert_eq!(state.enemy_uids.len() - before, grown, "{who:?}");
+        }
     }
 
     #[test]

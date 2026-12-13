@@ -976,7 +976,7 @@ impl StepCtx {
         let p = &state.player;
         let present = state.powers.present_kinds();
         let s = &mut self.state;
-        self.stars = i32::from(p.stars.max(0));
+        self.stars = p.stars.max(0);
         s[V4_STARS] = clampf(self.stars as f32 / 5.0, 0.0, 3.0);
         s[V4_STARS + 1] = clampf(p.stars_gained_this_turn as f32 / 5.0, 0.0, 3.0);
         if present.intersects(&PLAYER_V4_MASK) {

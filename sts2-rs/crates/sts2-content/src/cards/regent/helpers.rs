@@ -64,8 +64,7 @@ pub(crate) fn current_block(state: &CombatState) -> i32 {
 /// now this is the single mutation site so the future dispatcher
 /// can wrap it transparently.
 ///
-/// `player.stars` is an `i8` so we saturate. No-op on `amount <= 0`
-/// to match Python semantics (no negative-grant path at the pin).
+/// No-op on `amount <= 0` to match Python semantics (no negative-grant path at the pin).
 pub(crate) fn gain_stars(state: &mut CombatState, amount: i32) {
     // Delegate to the central core-side site so every gain path (card bodies
     // here, plus `Effect::GainStars` from StarNextTurn / Genesis) shares ONE

@@ -319,7 +319,7 @@ pub fn view(ctx: &FrontCtx, t: &CombatState, basis: Basis) -> (Shape, Residual) 
     if basis != Basis::Projected || ctx.has(ENERGY_CARRIES) {
         feats.push(t.player.energy);
     }
-    feats.push(i32::from(t.player.stars));
+    feats.push(t.player.stars);
     feats.push(i32::from(t.player.orbs.capacity));
     for &k in pmono {
         feats.push(t.player_power_amount(k));

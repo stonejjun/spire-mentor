@@ -12582,19 +12582,32 @@ fn react_monarchs_gaze(state: &mut CombatState, ctx: &DamageCtx) {
                     let corpse_uid = target_ref
                         .to_creature_uid(state)
                         .expect("corpse check already resolved the uid");
+                    let drain = |state: &mut CombatState| {
+                        if !absorbed_by_artifact {
+                            crate::card_effects::apply_signed_power_to_creature_allow_dead(
+                                state,
+                                corpse_uid,
+                                PowerKind::Strength,
+                                -mg_amount,
+                            );
+                        }
+                    };
+                    // `BeforeApplied` drains the Strength before the power
+                    // lands. Only the Regent's fights use that order here:
+                    // the other characters' recorded frames keep the old one.
+                    let drain_first =
+                        state.player.character == Some(crate::potions::CharacterId::Regent);
+                    if drain_first {
+                        drain(state);
+                    }
                     crate::card_effects::apply_power_to_creature_cardless_allow_dead(
                         state,
                         corpse_uid,
                         PowerKind::MonarchsGazeStrengthDown,
                         mg_amount,
                     );
-                    if !absorbed_by_artifact {
-                        crate::card_effects::apply_signed_power_to_creature_allow_dead(
-                            state,
-                            corpse_uid,
-                            PowerKind::Strength,
-                            -mg_amount,
-                        );
+                    if !drain_first {
+                        drain(state);
                     }
                 } else if let Some(target_uid) = target_ref.to_creature_uid(state) {
                     // The shared temporary-Strength apply: the drain lands

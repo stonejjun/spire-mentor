@@ -4270,7 +4270,7 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
     state.player.max_energy = i8::try_from(parsed.player.max_energy).unwrap_or(i8::MAX);
     state.player.character = character_id_from_class(&parsed.player.class);
     state.player.powers.clone_from(&player_powers);
-    state.player.stars = i8::try_from(parsed.player.stars.unwrap_or(0)).unwrap_or(0);
+    state.player.stars = parsed.player.stars.unwrap_or(0);
     if let Some(buckets) = parsed.player.cards_played_this_turn {
         state.player.cards_played_this_turn = buckets;
     }
@@ -5434,7 +5434,7 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
                 }
             }
         }
-        state.allies[i].stars = i8::try_from(a.stars).unwrap_or(i8::MAX);
+        state.allies[i].stars = a.stars;
         if let Some(orbs) = &a.orbs {
             // Their own Focus, off their powers (the seated player's is ours).
             let focus = a

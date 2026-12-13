@@ -113,6 +113,27 @@ fn a_shoot_card_gives_other_characters_one_slot() {
     assert_eq!(fool::arrow_slot_count(&state), 1);
 }
 
+/// The deck is dealt into the draw pile before combat is in progress, so a
+/// Shoot card in it gives no slot until it is drawn; the slot then stays. Only
+/// the Regent's fights follow that, the others have it from the start.
+#[test]
+fn a_shoot_card_of_the_deck_gives_the_regent_a_slot_once_drawn() {
+    for (who, dealt) in [(CharacterId::Regent, 0), (CharacterId::Silent, 1)] {
+        let (mut state, _) = fresh_as(GameVersion::V0_115_0, who);
+        let uid = add_card(&mut state, CardId::QuickShot);
+        state.player.hand.clear();
+        state.player.draw.push(uid);
+        assert_eq!(fool::arrow_slot_count(&state), dealt, "{who:?}");
+        assert_eq!(fool::player_has_any_arrows(&state), dealt == 1, "{who:?}");
+        assert_eq!(sts2_core::cards::draw_via_state(&mut state, 1), 1);
+        assert!(state.player.hand.contains(&uid));
+        state.player.hand.clear();
+        state.player.draw.push(uid);
+        assert_eq!(fool::arrow_slot_count(&state), 1, "{who:?}");
+        assert_eq!(fool::available_arrow_count(&state), 1, "{who:?}");
+    }
+}
+
 /// FoolishShot-style shot: 15 + Aim 6 (SongBow) = 21; Aim is spent by the
 /// latched start amount; the target is Impaled (HitCounter 3) holding the
 /// arrow; the quiver is empty.

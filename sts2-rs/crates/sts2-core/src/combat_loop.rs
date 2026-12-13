@@ -293,11 +293,17 @@ fn reset_void_form_play_tally(state: &mut CombatState) {
 /// 999999999, so no card is free for the rest of the turn the Void Form landed
 /// in. Only `cardsPlayedThisTurn >= Amount` is ever read and only another
 /// Void Form apply raises `Amount` (which re-runs this), so raising the tally
-/// to the post-apply `Amount` is the same gate without the huge value.
+/// to the post-apply `Amount` is the same gate without the huge value. The
+/// Regent's tally takes the C# value: the power's hover shows it.
 pub fn void_form_spend_this_turn(state: &mut CombatState) {
+    let floor = if state.player.character == Some(crate::potions::CharacterId::Regent) {
+        999_999_999
+    } else {
+        0
+    };
     for uid in void_form_uids(state) {
         if let Some(p) = state.powers.get_mut_by_id(uid.0) {
-            p.counter = p.counter.max(p.amount);
+            p.counter = p.counter.max(p.amount).max(floor);
         }
     }
 }
@@ -802,6 +808,7 @@ fn reset_seat_for_turn(state: &mut CombatState) {
     // `combat.py:1550-1551`); consumed by `Radiate`
     // (hits = stars gained this turn — `cards/regent.py:L500-504`).
     state.player.stars_gained_this_turn = 0;
+    state.obs_shadow.stars_lost_this_turn = 0;
     // Bead `sts2-rs-jm6e` (ozy.4-rider): reset the per-turn
     // player-as-dealer powered-hits counter consumed by
     // BeatIntoShape (`sts2-rl-agent@01c094d:sts2_env/cards/
@@ -1295,6 +1302,9 @@ fn fire_side_turn_start_on_setup_pause(state: &mut CombatState, already_fired: b
         return true;
     }
     if state.coop.seat_run.is_some() || state.host.defers_side_turn_start() {
+        // C# grants Divine Right's stars on entering the room, so they show
+        // on the pick even where the host puts `AfterSideTurnStart` off.
+        crate::relic_effects::divine_right_before_deferred_side_start(state);
         return false;
     }
     if !state.is_over {
@@ -1343,7 +1353,7 @@ fn setup_pause_or_combat_end(state: &mut CombatState) -> StepResult {
 /// (Regent full seeds 2669/4138).
 fn spend_card_stars(state: &mut CombatState, idx: usize) -> i32 {
     if state.cards[idx].card_id == cards::CardId::Stardust {
-        let x = i32::from(state.player.stars);
+        let x = state.player.stars;
         if x > 0 {
             let _ = state.spend_card_play_stars(x);
         }
@@ -7409,7 +7419,14 @@ pub fn apply_damage_to_player_src(
         damage_remaining.min(state.player.block).max(0)
     };
     state.player.block -= absorbed;
-    let unblocked = (damage_remaining - absorbed).max(0);
+    // The dry run split the hit too: block the hook spent (Thorns kills an
+    // Explosive attacker) does not raise the HP loss. Only the Regent's fights
+    // read the dry run's split; the others' are pinned as they were.
+    let soaked = match pre_absorbed {
+        Some(pre) if state.player.character == Some(crate::potions::CharacterId::Regent) => pre,
+        _ => absorbed,
+    };
+    let unblocked = (damage_remaining - soaked).max(0);
 
     // Bead `sts2-rs-xsvp9`: track DamageReceivedEntry analogues for the
     // player. C# `Spite.LostHpThisTurn` and `TearAsunder`'s `CalculatedHits`
@@ -8545,6 +8562,7 @@ fn check_combat_end_full(state: &mut CombatState) -> StepResult {
             // combat-end teardown (bead `sts2-rs-2e9q2`); in co-op the fight
             // goes on while a teammate lives.
             if crate::coop::seated_player_died(state) {
+                crate::obs_shadow::CombatObsShadow::note_death(state);
                 // Fire after_combat_end ONLY on player death — no victory hook.
                 hooks::dispatch_after_combat_end(state, &CombatLifecycleCtx::default());
                 // Bead `sts2-rs-j87`: parallel relic-effects bus drain.
@@ -13765,7 +13783,7 @@ fn resolve_auto_played_card_inner(
     // `AutoPlayStarX = spent + 1`; leave that stamp alone (clearing it made
     // `play_stardust` spend the empty pool: Regent v0.111.0 2020).
     if top_card_id == cards::CardId::Stardust && !skip_x_capture {
-        let stamp = i32::from(state.player.stars).max(0) + 1;
+        let stamp = state.player.stars.max(0) + 1;
         state.cards[top_idx].set_combat_var(crate::cards::VarKey::AutoPlayStarX, stamp);
     }
 
@@ -18351,6 +18369,27 @@ mod tests {
         );
     }
 
+    /// Void Form ends its turn with every free play spent (C# sets the tally to
+    /// 999999999). The Regent's tally holds that number, the others' the amount;
+    /// both spend every charge.
+    #[test]
+    fn void_form_spends_every_charge_of_its_turn() {
+        use crate::potions::CharacterId;
+        for (who, tally) in [(CharacterId::Regent, 999_999_999), (CharacterId::Silent, 2)] {
+            let mut state = state_for_turn_start(2, 0);
+            state.player.character = Some(who);
+            let power_id = NonZeroU32::new(77).expect("non-zero");
+            state.powers.push(crate::Power::new(
+                power_id,
+                crate::powers::PowerKind::VoidForm,
+                2,
+            ));
+            state.player.powers.push(crate::PowerUid(power_id));
+            void_form_spend_this_turn(&mut state);
+            assert_eq!(void_form_cards_played_this_turn(&state), tally, "{who:?}");
+        }
+    }
+
     /// GH #363 A2 — the owner's turn start zeroes VoidForm's tally, per C#
     /// `VoidFormPower.BeforeSideTurnStart` (VoidFormPower.cs:75-83).
     #[test]
@@ -21693,6 +21732,55 @@ mod tests {
             "the chain stopped after one hit"
         );
         assert_eq!(state.player.block, 7, "the move body's effect still ran");
+    }
+
+    /// Thorns kills an Explosive attacker before its hit lands. v0.114.0 has
+    /// already split the hit against the block the blast then spends
+    /// (CreatureCmd.cs:312-335), so the Regent loses no HP; v0.115.0 splits it
+    /// again. The other characters' fights keep the v0.115.0 split on both.
+    #[test]
+    fn a_blast_before_the_hit_does_not_raise_the_regents_loss() {
+        use crate::potions::CharacterId;
+        use crate::GameVersion::{V0_114_0, V0_115_0};
+        for (who, version, hp) in [
+            (CharacterId::Regent, V0_114_0, 50),
+            (CharacterId::Regent, V0_115_0, 49),
+            (CharacterId::Fool, V0_114_0, 49),
+        ] {
+            let mut state = state_for_enemy_turn_exec(
+                1,
+                MonsterKind::ShrinkerBeetle,
+                Intent::Attack { damage: 6 },
+            );
+            state.player.character = Some(who);
+            state.game_version = version;
+            state.player.block = 10;
+            state.creatures[0].current_hp = 2;
+            for (id, kind, amount) in [
+                (9200, PowerKind::Thorns, 3),
+                (9201, PowerKind::Explosive, 5),
+            ] {
+                let uid = PowerUid::new(id).expect("nz");
+                state.powers.push(Power {
+                    id: uid.0,
+                    kind,
+                    amount,
+                    counter: 0,
+                    applier: None,
+                    skip_next_tick: false,
+                });
+                if kind == PowerKind::Thorns {
+                    state.player.powers.push(uid);
+                } else {
+                    state.creatures[0].powers.push(uid);
+                }
+            }
+            let dealer = CreatureRef::Enemy(CreatureUid(state.creatures[0].id));
+            let _ = apply_damage_to_player(&mut state, dealer, 6, ValueProps::MOVE, None);
+            assert_eq!(state.creatures[0].current_hp, 0, "Thorns killed the dealer");
+            assert_eq!(state.player.current_hp, hp, "{who:?} on {version:?}");
+            assert_eq!(state.player.block, 0, "{who:?} on {version:?}");
+        }
     }
 
     /// C# `GasBomb.ExplodeMove` ends in `CreatureCmd.Kill(base.Creature)`, a

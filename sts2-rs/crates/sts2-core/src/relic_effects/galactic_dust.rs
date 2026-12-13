@@ -21,6 +21,13 @@ pub(crate) fn on_on_stars_spent_galactic_dust(
     } else {
         return EffectResult::NotImplemented;
     }
+    // C# grants one `StarsSpent / 10 * 10` block (GalacticDust.cs), which
+    // Juggernaut and the like see once. Kept to the Regent so the other
+    // characters' recorded games stay as they are.
+    if block_triggers > 1 && state.player.character == Some(crate::potions::CharacterId::Regent) {
+        gain_block_player_unpowered(state, GALACTIC_DUST_BLOCK * block_triggers);
+        return EffectResult::Resolved;
+    }
     for _ in 0..block_triggers {
         // C# `GalacticDust.cs`: `BlockVar(10m, ValueProp.Unpowered)`
         // — bypass Frail/Dexterity (bead `sts2-rs-fkwls`).

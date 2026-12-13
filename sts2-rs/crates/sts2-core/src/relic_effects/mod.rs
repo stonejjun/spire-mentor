@@ -119,6 +119,7 @@ pub mod vexing_puzzlebox;
 // `pub use channels::*` re-exports every generated `register_<chan>`/
 // `dispatch_<chan>`/`<Chan>Fn` so `relic_effects::<name>` keeps resolving.
 pub use channels::*;
+pub(crate) use divine_right::divine_right_before_deferred_side_start;
 
 pub use crate::runstate::RoomType;
 pub use crate::runstate::{CardReward, RelicReward, Reward};

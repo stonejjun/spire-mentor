@@ -1901,7 +1901,9 @@ pub struct PlayerCombatState {
     /// 127 in a long fight, which an `i8` silently capped (GH #1054).
     pub energy: i32,
     pub max_energy: i8,
-    pub stars: i8,
+    /// Stars held (C# `PlayerCombatState.Stars`, an `int`): a long fight with
+    /// The Sealed Throne passes 127, where an `i8` stopped counting.
+    pub stars: i32,
 
     pub current_hp: i32,
     pub max_hp: i32,
@@ -6825,20 +6827,22 @@ impl CombatState {
     /// stars-gained counter. Core-side mirror of the content-crate
     /// `cards::regent::helpers::gain_stars` so listener-walk effects
     /// (e.g. `StarNextTurnPower.AfterEnergyReset`) can gain stars
-    /// without reaching into the content crate. `player.stars` is an
-    /// `i8` so we saturate; non-positive amounts are no-ops (matches the
+    /// without reaching into the content crate. Non-positive
+    /// amounts are no-ops (matches the
     /// Python pin's no-negative-grant semantics).
     pub fn gain_stars(&mut self, amount: i32) {
         if amount <= 0 {
             return;
         }
-        let amount_i8 = i8::try_from(amount).unwrap_or(i8::MAX);
-        self.player.stars = self.player.stars.saturating_add(amount_i8);
+        self.player.stars = self.player.stars.saturating_add(amount);
         let amount_u32 = u32::try_from(amount).unwrap_or(u32::MAX);
         self.player.stars_gained_this_turn = self
             .player
             .stars_gained_this_turn
             .saturating_add(amount_u32);
+        if self.player.character == Some(crate::potions::CharacterId::Regent) {
+            self.obs_shadow.note_stars(amount);
+        }
         // `BlackHolePower.AfterStarsGained` (C# `BlackHolePower.cs`): a
         // positive stars GAIN deals `Amount` damage to every enemy. This is
         // the central core-side gain site (`Effect::GainStars` from
@@ -7148,15 +7152,15 @@ impl CombatState {
         if amount <= 0 {
             return 0;
         }
-        let available = i32::from(self.player.stars);
+        let available = self.player.stars;
         let spent = amount.min(available);
         if spent <= 0 {
             return 0;
         }
-        self.player.stars = self
-            .player
-            .stars
-            .saturating_sub(i8::try_from(spent).unwrap_or(i8::MAX));
+        self.player.stars -= spent;
+        if self.player.character == Some(crate::potions::CharacterId::Regent) {
+            self.obs_shadow.note_stars(-spent);
+        }
         let ctx = crate::hooks::StarsSpentCtx { amount: spent };
         crate::hooks::dispatch_on_stars_spent(self, &ctx);
         let _ = crate::relic_effects::dispatch_on_stars_spent(self, &ctx);
@@ -10299,6 +10303,7 @@ impl CombatState {
         if hand_len_after <= hand_len_before {
             return;
         }
+        crate::fool::note_shoot_drawn(self);
         // Perf: one block copy of the `Copy` uids (same contents as an
         // item-by-item collect).
         let drawn: smallvec::SmallVec<[CardUid; 8]> =
@@ -17374,7 +17379,7 @@ pub(crate) fn push_card_play_actions_with(
             let slow = flags & LF_SLOW_GATES != 0;
             if slow
                 && card_has_star_cost_bit(card.card_id)
-                && effective_star_cost_in_combat(state, card) > i32::from(state.player.stars)
+                && effective_star_cost_in_combat(state, card) > state.player.stars
             {
                 continue;
             }
@@ -23103,7 +23108,7 @@ mod tests {
             base_block: 0,
             ..Card::pod_defaults()
         };
-        let star_card_offered = |stars: i8, free: bool| {
+        let star_card_offered = |stars: i32, free: bool| {
             let mut state = CombatState {
                 phase: CombatPhase::PlayerPlayPhase,
                 ..CombatState::default()

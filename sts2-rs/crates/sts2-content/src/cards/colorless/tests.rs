@@ -2480,6 +2480,25 @@ pin_registered!(pin_splash, Splash);
 
 /// Bead `sts2-rs-9qlp`: the hand-rolled Splash spec must match the
 /// C# shape at `decompiled/MegaCrit.Sts2.Core.Models.Cards/Splash.cs:14`.
+/// v0.114.0 replaced Rapid Shot by Twin Shot. The Regent's Splash draws from
+/// the build's own Fool pool; the Silent's keeps the pool its recorded games
+/// were played with.
+#[test]
+fn the_regents_splash_reads_the_builds_fool_pool() {
+    use sts2_core::potions::CharacterId;
+    use sts2_core::GameVersion;
+    for (who, version, want, gone) in [
+        (CharacterId::Regent, GameVersion::V0_115_0, CardId::TwinShot, CardId::RapidShot),
+        (CharacterId::Regent, GameVersion::V0_113_0, CardId::RapidShot, CardId::TwinShot),
+        (CharacterId::Silent, GameVersion::V0_115_0, CardId::RapidShot, CardId::TwinShot),
+    ] {
+        let mut state = CombatState { game_version: version, ..Default::default() };
+        state.player.character = Some(who);
+        let ids = crate::cards::colorless::helpers::distinct_cross_character_attack_ids(&mut state, usize::MAX);
+        assert!(ids.contains(&want) && !ids.contains(&gone), "{who:?} {version:?}");
+    }
+}
+
 #[test]
 fn splash_spec_matches_csharp_pin() {
     let spec = splash();

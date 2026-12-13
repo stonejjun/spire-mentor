@@ -25,8 +25,17 @@ pub(crate) fn play_beat_into_shape(
     target: Option<CreatureUid>,
 ) -> EffectResult {
     let t = target.expect("BeatIntoShape: Enemy-targeted");
-    let forge = resolving_preview(state, preview_beat_into_shape, target);
+    let mut forge = resolving_preview(state, preview_beat_into_shape, target);
+    let per_hit = |state: &CombatState| if current_card_upgraded(state) { 7 } else { 5 };
+    let before = per_hit(state);
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    // The forge is worked out after the hit. A hit that kills the Magi Knight
+    // ends its Dampen, so the card is back to its upgraded numbers by then.
+    // Only the Regent's fights do this; another character's recorded games
+    // keep the numbers from before the hit.
+    if state.player.character == Some(sts2_core::potions::CharacterId::Regent) {
+        forge = forge / before * per_hit(state);
+    }
     let _ = forge_from_card(state, forge);
     EffectResult::Resolved
 }

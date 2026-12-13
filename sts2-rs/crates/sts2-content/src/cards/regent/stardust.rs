@@ -42,7 +42,7 @@ pub(crate) fn play_stardust(state: &mut CombatState, _t: Option<CreatureUid>) ->
     let last_stars_spent = if star_x > 0 {
         star_x - 1
     } else {
-        let spent = state.spend_stars(i32::from(state.player.stars));
+        let spent = state.spend_stars(state.player.stars);
         if let Some(card) = card_idx.and_then(|idx| state.cards.get_mut(idx)) {
             card.set_combat_var(sts2_core::cards::VarKey::AutoPlayStarX, spent + 1);
         }

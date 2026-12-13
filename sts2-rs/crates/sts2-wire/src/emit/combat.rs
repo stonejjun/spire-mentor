@@ -1070,7 +1070,7 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
     }
 
     if state.player.stars != 0 {
-        set(&mut player, "stars", i32::from(state.player.stars));
+        set(&mut player, "stars", state.player.stars);
     }
 
     // Per-turn play counters — emitted only mid-turn (any bucket non-zero)
@@ -1487,7 +1487,7 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
                     }
                 }
                 if a.stars != 0 {
-                    set(&mut m, "stars", i32::from(a.stars));
+                    set(&mut m, "stars", a.stars);
                 }
                 if a.orbs.capacity > 0 || a.orbs.sized {
                     // Their own Focus: a teammate seat's powers are stashed.
@@ -2323,7 +2323,7 @@ fn x_table(
     let id = card.card_id;
     let on_stars = id == CardId::Stardust;
     let avail = if on_stars {
-        i32::from(state.player.stars)
+        state.player.stars
     } else {
         state.player.energy
     }

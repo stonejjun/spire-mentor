@@ -1356,8 +1356,15 @@ pub(crate) fn distinct_cross_character_attack_ids(
         && own != Some(CharacterId::Fool)
         && state.game_version >= sts2_core::GameVersion::V0_113_0
     {
+        // The v0.114.0 pool holds TwinShot in RapidShot's slot
+        // (`v0111::pool_substitute`). Only the Regent reads it here so far:
+        // the Silent's trajectories are pinned with the old card.
+        let swap = own == Some(CharacterId::Regent);
         for f in crate::cards::fool_pool::FOOL_SPECS {
-            let s = f();
+            let mut s = f();
+            if swap {
+                s = crate::cards::v0111::pool_spec_of(s, state.game_version);
+            }
             if eligible(&s) && !crate::cards::spec_index::is_multiplayer_only(s.id) {
                 pool.push(s.id);
             }

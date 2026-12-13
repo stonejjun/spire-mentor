@@ -757,6 +757,31 @@ fn monarchs_gaze_strength_down_negated_by_enemy_artifact() {
     assert_eq!(enemy_has_power(&state, b, PowerKind::Strength), Some(-1));
 }
 
+/// A reviving foe keeps what the killing blow's Monarch's Gaze put on it. The
+/// drain comes first (`TemporaryStrengthPower.BeforeApplied`), as on a living
+/// foe; only the Regent's fights list the two in that order.
+#[test]
+fn monarchs_gaze_drains_a_corpse_before_its_power_lands() {
+    use sts2_core::potions::CharacterId;
+    install_pool();
+    let kinds = [PowerKind::Strength, PowerKind::MonarchsGazeStrengthDown];
+    for who in [CharacterId::Regent, CharacterId::Silent] {
+        let (mut state, a, _b) = fresh_state_with_two_enemies(1, 80);
+        state.player.character = Some(who);
+        apply_power_to_enemy(&mut state, a, PowerKind::Illusion, 1);
+        apply_power_to_player(&mut state, PowerKind::MonarchsGaze, 1);
+        let _ = push_play_card(&mut state, CardId::ShiningStrike, 6, 0);
+        let _ = dispatch(&mut state, CardId::ShiningStrike, Some(a));
+        let mut got: Vec<_> = state.powers.iter().filter(|p| kinds.contains(&p.kind)).map(|p| (p.id, p.kind)).collect();
+        got.sort_unstable_by_key(|p| p.0);
+        let mut want = kinds;
+        if who != CharacterId::Regent {
+            want.reverse();
+        }
+        assert_eq!(got.iter().map(|p| p.1).collect::<Vec<_>>(), want, "{who:?}");
+    }
+}
+
 /// C# `CreatureCmd.Damage` runs `Hook.AfterDamageGiven` BEFORE
 /// `Hook.AfterDamageReceived` (CreatureCmd.cs:388-395): MonarchsGaze's
 /// StrengthDown lands first, then the Ceremonial Beast's
@@ -2314,6 +2339,38 @@ fn beat_into_shape_same_target_hits_count_and_self_excluded() {
         20,
         "same-target: forge 5 + 1×5 = 10 (own hit excluded) → +20",
     );
+}
+
+/// A hit that kills the Dampen's caster gives the card its upgrade back
+/// before `BeatIntoShape.cs` works out its forge: 7 + 1 x 7. Another
+/// character's play keeps the number from before the hit (5 + 1 x 5).
+#[test]
+fn beat_into_shape_forges_after_the_hit_ends_dampen() {
+    use sts2_core::potions::CharacterId;
+    install_pool();
+    for (who, want) in [(CharacterId::Regent, 14), (CharacterId::Silent, 10)] {
+        let (mut state, a, _b) = fresh_state_with_two_enemies(6, 200);
+        state.player.character = Some(who);
+        let player = state.init_player_creature();
+        let _ = sts2_core::damage::apply_damage(
+            &mut state,
+            CreatureRef::Player,
+            a,
+            1,
+            sts2_core::hooks::ValueProps::MOVE,
+            None,
+        );
+        let uid = push_play_card(&mut state, CardId::BeatIntoShape, 7, 0);
+        sts2_core::card_by_uid_mut(&mut state.cards, uid).unwrap().upgraded = true;
+        // The Magi Knight's Dampen: apply it with its caster, then downgrade.
+        sts2_core::monster_power_effects::install_dampen_power_handlers();
+        sts2_core::card_effects::apply_power_to_creature_with_applier(&mut state, player, PowerKind::Dampen, 1, Some(a));
+        let _ = sts2_core::monster_power_effects::dispatch_after_applied_for_power(&mut state, player, PowerKind::Dampen, Some(a));
+        assert!(!sts2_core::card_by_uid(&state.cards, uid).unwrap().upgraded, "Dampen downgrades the card");
+        let before = sovereign_blade_total_damage(&state);
+        let _ = dispatch(&mut state, CardId::BeatIntoShape, Some(a));
+        assert_eq!(sovereign_blade_total_damage(&state) - before, 10 + want, "{who:?}");
+    }
 }
 
 /// `BigBang`: +1 energy, +1 star, draws 1.
@@ -3982,6 +4039,29 @@ fn refine_blade_energy_and_forges_nine() {
         .find(|&&u| state.cards[u.0.get() as usize - 1].card_id == CardId::SovereignBlade)
         .expect("RefineBlade forge spawned a blade");
     assert_eq!(state.cards[blade_uid.0.get() as usize - 1].base_damage, 19);
+}
+
+/// `RefineBlade.cs` forges before it applies the energy power, so Arsenal's
+/// Strength for the created blade is the older power. Another character's play
+/// of it keeps the order its recorded games have.
+#[test]
+fn refine_blade_forges_before_the_energy_power() {
+    use sts2_core::potions::CharacterId;
+    install_pool();
+    for (who, want) in [
+        (CharacterId::Regent, [PowerKind::Strength, PowerKind::EnergyNextTurn]),
+        (CharacterId::Silent, [PowerKind::EnergyNextTurn, PowerKind::Strength]),
+    ] {
+        let (mut state, _e) = fresh_state_with_enemy(200);
+        state.player.character = Some(who);
+        let _ = state.init_player_creature();
+        apply_power_to_player(&mut state, PowerKind::Arsenal, 1);
+        let _ = push_play_card(&mut state, CardId::RefineBlade, 0, 0);
+        let _ = dispatch(&mut state, CardId::RefineBlade, None);
+        let mut got: Vec<_> = state.powers.iter().filter(|p| want.contains(&p.kind)).map(|p| (p.id, p.kind)).collect();
+        got.sort_unstable_by_key(|p| p.0);
+        assert_eq!(got.iter().map(|p| p.1).collect::<Vec<_>>(), want, "{who:?}");
+    }
 }
 
 /// SummonForth: Forge 8 + scan-and-pull existing blades from

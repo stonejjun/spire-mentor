@@ -859,7 +859,7 @@ impl CliCharacter {
     /// that's actually combat-relevant at fight start. Seeding
     /// `stars = 3` reproduces that effect without wiring a full
     /// relic object. Ironclad has no starting stars.
-    fn starting_stars(self) -> i8 {
+    fn starting_stars(self) -> i32 {
         match self {
             CliCharacter::Ironclad
             | CliCharacter::Silent

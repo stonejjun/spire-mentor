@@ -1092,7 +1092,11 @@ fn hash_player_tail<E: HashEncoding, H: Hasher>(
         Err(_) => p.energy.hash(h),
     }
     p.max_energy.hash(h);
-    p.stars.hash(h);
+    // `stars` widened i8 -> i32 the same way.
+    match i8::try_from(p.stars) {
+        Ok(s) => s.hash(h),
+        Err(_) => p.stars.hash(h),
+    }
     p.current_hp.hash(h);
     p.max_hp.hash(h);
     p.block.hash(h);

@@ -212,7 +212,7 @@ pub fn features(s: &CombatState) -> Vec<i32> {
         s.player.current_hp,
         s.player.block,
         s.player.potions.len() as i32,
-        i32::from(s.player.stars),
+        s.player.stars,
         i32::from(s.player.orbs.capacity),
     ]);
     for k in [

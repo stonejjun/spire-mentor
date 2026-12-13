@@ -754,7 +754,7 @@ pub fn eval_features_wide(state: &CombatState) -> [f32; WIDE_FEATURE_DIM] {
     out[2] = state.player.block as f32 / max_hp;
     out[3] = state.player.energy as f32;
     out[4] = f32::from(state.player.max_energy);
-    out[5] = f32::from(state.player.stars);
+    out[5] = state.player.stars as f32;
     out[6] = state.player.hand.len() as f32;
     out[7] = state.player.draw.len() as f32;
     out[8] = state.player.discard.len() as f32;

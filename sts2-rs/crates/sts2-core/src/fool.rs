@@ -834,15 +834,43 @@ pub fn on_creature_escape(state: &mut CombatState, fled: CreatureUid) {
 /// "a Shoot card was ever added" is "the arena holds a Shoot card"; the slot
 /// is granted lazily here (and read virtually by the getters) instead of at
 /// each of the engine's many card-creation sites.
-#[must_use]
 ///
 /// The Fool's own `BaseArrowSlotCount` (1) slot, which `PlayerCombatState`
 /// builds when combat starts, is likewise granted on first use.
+///
+/// `AddInternal` only grants it while combat is in progress, and the deck is
+/// dealt into the draw pile before that: a Shoot card of the deck gives no
+/// slot until it first leaves the draw pile. Only the Regent's fights follow
+/// that ([`note_shoot_drawn`] makes the slot for good at the draw); another
+/// character's recorded games have the slot from the first turn.
+#[must_use]
 pub fn shoot_slot_pending(state: &CombatState) -> bool {
-    enabled(state)
-        && arrow_slot_count_raw(state) == 0
-        && (state.player.character == Some(crate::potions::CharacterId::Fool)
-            || state.cards.holds_shoot_tag())
+    use crate::potions::CharacterId;
+    if !enabled(state) || arrow_slot_count_raw(state) != 0 {
+        return false;
+    }
+    match state.player.character {
+        Some(CharacterId::Fool) => true,
+        Some(CharacterId::Regent) => {
+            state.cards.holds_shoot_tag()
+                && state.cards.iter().any(|c| {
+                    c.tags.contains(CardTag::Shoot)
+                        && (c.combat_var(crate::cards::VarKey::GeneratedInCombat) != 0
+                            || !state.player.draw.contains(&c.uid))
+                })
+        }
+        _ => state.cards.holds_shoot_tag(),
+    }
+}
+
+/// A draw landed in the Regent's hand: a Shoot card among it makes the slot
+/// now, so that it stays once the card is shuffled back (see
+/// [`shoot_slot_pending`]).
+#[inline]
+pub(crate) fn note_shoot_drawn(state: &mut CombatState) {
+    if state.player.character == Some(crate::potions::CharacterId::Regent) && state.cards.holds_shoot_tag() {
+        sync_shoot_slot(state);
+    }
 }
 
 /// Materialise a pending [`shoot_slot_pending`] slot.

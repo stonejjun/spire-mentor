@@ -55,7 +55,7 @@ struct Setup {
     draw: Vec<CardId>,
     enemy_hps: Vec<i32>,
     relics: Vec<Relic>,
-    stars: i8,
+    stars: i32,
     player_powers: Vec<(sts2_core::PowerKind, i32)>,
     version: sts2_core::GameVersion,
     /// The first enemy is a mid-revive corpse: 0 HP with `Adaptable`.
