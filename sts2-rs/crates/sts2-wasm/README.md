@@ -35,12 +35,12 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
 
 각 항목은 둘 중 하나다.
 
-1. **정수**: 그 시점 후보 목록의 인덱스. `FOOL`에서는 `run_eval`의 `act`, 즉 AlphaDefect `Host::step(rm, i)`의 인자와 같다. `run_eval --record-actions`가 레코드의 `actions`로 남기는 형식이다.
+1. **정수**: 그 시점 후보 목록의 인덱스. 모든 캐릭터에서 `run_eval`의 `act`, 즉 AlphaDefect `Host::step(rm, i)`의 인자와 같다. `run_eval --record-actions`가 레코드의 `actions`로 남기는 형식이다.
 2. **객체**: 엔진 `RunAction`의 와이어 표기(`sts2_wire::emit::run_action_to_value`). 예: `{"action":"rest_option","idx":1}`, `{"action":"play_card","hand_idx":0,"target_index":0}`. `null` 필드는 생략할 수 있다. 현재 후보 중에 없으면 오류가 난다. 수정 구슬 칸과 엔딩 화면은 엔진 행동이 아니므로 정수만 쓸 수 있다.
 
 객체의 `action` 이름: `move`(col), `play_card`(hand_idx, target_index), `end_turn`, `drink_potion`(potion_slot, target_index), `combat_resolve_choice`(option), `event_choice`(idx), `pick_boss_relic`(idx), `pick_card_reward`(idx), `reroll_card_reward`, `sacrifice_card_reward`, `take_reward`(idx), `proceed_rewards`, `collect_treasure`, `take_chest_relic`(idx), `skip_relic`, `rest_option`(idx), `smith_card`(idx), `shop_buy_card` / `shop_buy_relic` / `shop_buy_potion`(idx), `shop_remove_card`(deck_idx), `leave_shop`, `remove_deck_card` / `upgrade_deck_card` / `transform_deck_card` / `enchant_deck_card` / `grant_deck_card`(idx), `confirm_deck_selection`, `use_potion_ooc`(potion_slot), `discard_potion`(potion_slot), `potion_swap`(discard_slot).
 
-`FOOL` 이외 캐릭터는 AlphaDefect 호스트가 지원하지 않아 엔진의 `get_available_actions()`를 직접 쓴다(자동 수령 없음, 수정 구슬은 자동 해소, 후보 순서가 다름). `run_eval`은 이 캐릭터들의 테이프를 만들지 않는다.
+6개 캐릭터 모두 `run_eval`과 같은 AlphaDefect 호스트(`Host::new_run_as`)로 재생하므로 후보 순서와 자동 처리 단계가 같다.
 
 ## SceneReplay v1
 

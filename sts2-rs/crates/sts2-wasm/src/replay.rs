@@ -1,17 +1,15 @@
 //! Driving a run along an action tape.
 //!
-//! A Fool run is driven through the AlphaDefect [`Host`], the code
-//! `run_eval` itself steps: the same candidate lists, the same automatic
-//! steps (gold, no-downside relics, the stall limit), the same indices. The
-//! host plays only the Fool, so the other characters are driven on the
-//! engine directly ([`Driver::Engine`]).
+//! Every character's run is driven through the AlphaDefect [`Host`], the
+//! code `run_eval` itself steps: the same candidate lists, the same automatic
+//! steps (gold, no-downside relics, the stall limit), the same indices.
 
 use fool_alphadefect_adapter::run::{Ending, RunChoice};
-use fool_alphadefect_adapter::{configure, Host, RunConfig};
+use fool_alphadefect_adapter::{Host, RunConfig};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sts2_core::potions::CharacterId;
-use sts2_core::run_manager::{ActionResult, Phase, RunAction, RunManager};
+use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::runstate::{RoomType, ScreenReward};
 use sts2_core::{GameMode, GameVersion, RelicId};
 use sts2_wire::emit::run_action_to_value;
@@ -36,7 +34,7 @@ pub struct Position {
     pub kind: String,
     /// The number of candidates.
     pub n: usize,
-    /// The host's candidates (empty for [`Driver::Engine`]).
+    /// The host's candidates.
     pub choices: Vec<RunChoice>,
     pub over: bool,
     pub won: bool,
@@ -44,13 +42,10 @@ pub struct Position {
     pub cut: bool,
 }
 
-pub enum Driver {
-    Host(Box<Host>),
-    Engine(Vec<RunAction>),
-}
+pub struct Driver(Box<Host>);
 
 impl Driver {
-    /// A fresh A10 run, built as `Host::new_run_after_mode` builds it.
+    /// A fresh A10 run, built as `run_eval` builds it (`Host::new_run_as`).
     ///
     /// # Errors
     ///
@@ -61,36 +56,15 @@ impl Driver {
         mode: GameMode,
     ) -> Result<(Self, RunManager), String> {
         sts2_core::event_log::arm_new_combats(true);
-        if character == CharacterId::Fool {
-            let cfg = RunConfig {
-                seed: seed.to_string(),
-                ascension: 10,
-                stall_turns: 20,
-                loop_cut: true,
-                route_summary: true,
-            };
-            let (host, rm) = Host::new_run_after_mode(Default::default(), &cfg, mode)?;
-            return Ok((Self::Host(Box::new(host)), rm));
-        }
-        // The caller's build scope, as `Host` reads it for the Fool.
-        let sv = sts2_e2e::build::current().max(GameVersion::V0_114_0);
-        let hash = sv.run_seed_hash(seed);
-        sts2_e2e::env::ensure_engine_installed();
-        let mut rm = sts2_content::run_callbacks::new_run_manager_for_character_with_ascension(
-            hash as i32,
-            character,
-            10,
-        )
-        .with_game_version(sv)
-        .with_run_seed(hash)
-        .with_game_mode(mode)
-        .with_neow_start();
-        configure(&mut rm);
-        // The Crystal Sphere board is the host's; the engine resolves it here.
-        rm.run_state.interactive_crystal_sphere = false;
-        let mut rm = rm.with_rolled_act1();
-        sts2_content::run_callbacks::initialize_run_setup(&mut rm);
-        Ok((Self::Engine(Vec::new()), rm))
+        let cfg = RunConfig {
+            seed: seed.to_string(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let (host, rm) = Host::new_run_as(Default::default(), &cfg, mode, character)?;
+        Ok((Self(Box::new(host)), rm))
     }
 
     /// Come to rest on the next decision.
@@ -99,69 +73,43 @@ impl Driver {
     ///
     /// The host cannot encode the position.
     pub fn observe(&mut self, rm: &mut RunManager, stepped: bool) -> Result<Position, String> {
-        match self {
-            Self::Host(host) => {
-                let f = host.observe(rm, stepped)?;
-                Ok(Position {
-                    n: if f.choices.is_empty() {
-                        0
-                    } else {
-                        host.count()
-                    },
-                    over: f.choices.is_empty() || f.frame.header[4] != 0,
-                    won: f.frame.header[5] != 0 && f.frame.header[15] == 0,
-                    cut: f.frame.header[15] != 0,
-                    kind: f.kind,
-                    choices: f.choices,
-                })
-            }
-            Self::Engine(actions) => {
-                if rm.phase() == Phase::Event {
-                    rm.bind_pending_event();
-                }
-                *actions = rm.get_available_actions();
-                let over = rm.phase() == Phase::RunOver || actions.is_empty();
-                Ok(Position {
-                    kind: engine_kind(rm, actions).into(),
-                    n: actions.len(),
-                    choices: Vec::new(),
-                    over,
-                    won: over && rm.run_state.player_won,
-                    cut: false,
-                })
-            }
-        }
+        let host = &mut self.0;
+        let f = host.observe(rm, stepped)?;
+        Ok(Position {
+            n: if f.choices.is_empty() {
+                0
+            } else {
+                host.count()
+            },
+            over: f.choices.is_empty() || f.frame.header[4] != 0,
+            won: f.frame.header[5] != 0 && f.frame.header[15] == 0,
+            cut: f.frame.header[15] != 0,
+            kind: f.kind,
+            choices: f.choices,
+        })
     }
 
     /// The engine actions behind the candidates (empty where the candidates
     /// are not engine actions: the ending screens, the Crystal Sphere).
     pub fn actions(&self) -> &[RunAction] {
-        match self {
-            Self::Host(h) if h.ending() != Ending::Playing || h.in_crystal_sphere() => &[],
-            Self::Host(h) => h.actions(),
-            Self::Engine(a) => a,
+        let h = &self.0;
+        if h.ending() != Ending::Playing || h.in_crystal_sphere() {
+            &[]
+        } else {
+            h.actions()
         }
     }
 
     /// The final boss is beaten and the host is on its ending screens.
     pub fn ending(&self) -> bool {
-        matches!(self, Self::Host(h) if h.ending() != Ending::Playing)
+        self.0.ending() != Ending::Playing
     }
 
     /// # Errors
     ///
     /// The engine refuses the action.
     pub fn step(&mut self, rm: &mut RunManager, i: usize) -> Result<(), String> {
-        match self {
-            Self::Host(h) => h.step(rm, i),
-            Self::Engine(actions) => {
-                let a = *actions.get(i).ok_or("action outside frame")?;
-                match rm.take_action(a) {
-                    ActionResult::Advanced | ActionResult::RunOver => Ok(()),
-                    r => Err(format!("rejected {a:?}: {r:?}")),
-                }
-            }
-        }
+        self.0.step(rm, i)
     }
 
     /// The candidate a tape entry names.
@@ -188,36 +136,6 @@ impl Driver {
                     .ok_or_else(|| format!("no candidate is {}", Value::Object(key.clone())))
             }
         }
-    }
-}
-
-fn engine_kind(rm: &RunManager, actions: &[RunAction]) -> &'static str {
-    use RunAction as A;
-    let deck_select = actions.iter().any(|a| {
-        matches!(
-            a,
-            A::RemoveDeckCard { .. }
-                | A::UpgradeDeckCard { .. }
-                | A::TransformDeckCard { .. }
-                | A::EnchantDeckCard { .. }
-                | A::GrantDeckCard { .. }
-                | A::SmithCard { .. }
-                | A::ConfirmDeckSelection
-        )
-    });
-    match rm.phase() {
-        Phase::RunOver => "GameOver",
-        Phase::Combat => "Combat",
-        _ if deck_select => "CardSelect",
-        Phase::CardReward if rm.card_reward_bundles().is_some() => "Bundle",
-        Phase::CardReward if rm.card_offer_choose_screen() => "CardSelect",
-        Phase::CardReward => "CardReward",
-        Phase::BossRelic | Phase::Event => "Event",
-        Phase::Shop => "Shop",
-        Phase::RestSite => "RestSite",
-        Phase::Treasure => "Treasure",
-        Phase::Rewards => "Rewards",
-        Phase::MapChoice => "Map",
     }
 }
 
@@ -569,7 +487,7 @@ fn drive(
             Some((_, Ok(i))) => i,
         };
         // The telemetry reads the host's candidate only for its offer lists,
-        // which the summary does not use; the engine driver has none.
+        // which the summary does not use.
         let choice = pos.choices.get(i).unwrap_or(&RunChoice::RewardLeave);
         let action = driver.actions().get(i).copied();
         tel.before(&rm, choice, action.as_ref());

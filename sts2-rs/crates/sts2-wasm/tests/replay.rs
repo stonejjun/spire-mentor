@@ -5,6 +5,7 @@
 //! The fixtures hold for the engine they were recorded on: a change in what a
 //! run does shows up here, and the tapes then have to be recorded again.
 
+use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_core::potions::CharacterId;
 use sts2_core::run_manager::{Phase, RunManager};
@@ -228,6 +229,51 @@ fn every_character_replays_in_both_modes() {
                 assert_eq!(replay(&seed, name, dread, &json!(tape)), doc, "{what}");
                 assert_eq!(replay(&seed, name, dread, &json!(keys)), doc, "{what}");
             }
+        }
+    }
+}
+
+/// Every character's tape indexes the candidates of `run_eval`'s host: a run
+/// driven here on [`Host::new_run_as`] itself replays decision for decision.
+#[test]
+fn every_character_replays_a_tape_of_run_evals_host() {
+    for (name, character) in CHARACTERS {
+        let seed = "WASMHOST";
+        let (tape, huds) = {
+            let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+            let cfg = RunConfig {
+                seed: seed.to_string(),
+                ascension: 10,
+                stall_turns: 20,
+                loop_cut: true,
+                route_summary: true,
+            };
+            let (mut host, mut rm) =
+                Host::new_run_as(Default::default(), &cfg, GameMode::Standard, character)
+                    .expect("a run");
+            let (mut tape, mut huds) = (Vec::new(), Vec::new());
+            for step in 0..200 {
+                let f = host.observe(&mut rm, step > 0).expect("observe");
+                if f.choices.is_empty() || f.frame.header[4] != 0 {
+                    break;
+                }
+                huds.push(truth(&rm));
+                // The last candidate now and then, so that fights end.
+                let i = if step % 3 == 0 { host.count() - 1 } else { 0 };
+                tape.push(i);
+                host.step(&mut rm, i).expect("step");
+            }
+            (tape, huds)
+        };
+        let doc = replay(seed, name, false, &json!(tape));
+        let what = format!("{name}: {}", doc["error"]);
+        assert_eq!(doc["error"], Value::Null, "{what}");
+        assert_eq!(doc["steps"], json!(tape.len()), "{what}");
+        let all = scenes(&doc);
+        assert!(all.len() > 2, "{what}");
+        for s in &all[..all.len() - 1] {
+            let step = s["step"].as_u64().expect("step") as usize;
+            assert_eq!(hud(s), huds[step], "{what} step {step}");
         }
     }
 }
