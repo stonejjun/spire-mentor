@@ -3041,10 +3041,10 @@ pub fn dispatch_before_side_turn_start(state: &mut CombatState, side: Side) -> E
 
 /// A dead player's relics hear no more hooks (C# `Player.IsActiveForHooks`,
 /// CombatState.cs:294): a card that kills its player on an enemy's Thorns is
-/// not counted by Shuriken. Only the Regent's combats read this; the others'
-/// are pinned as they were.
-fn regent_out_of_hooks(state: &CombatState) -> bool {
-    state.player.character == Some(crate::potions::CharacterId::Regent)
+/// not counted by Shuriken. Only the characters of `exact_rules` read this; the
+/// others' fights are pinned as they were.
+fn dead_out_of_hooks(state: &CombatState) -> bool {
+    state.player.character.is_some_and(crate::potions::CharacterId::exact_rules)
         && state.player.current_hp <= 0
 }
 
@@ -3059,7 +3059,7 @@ pub fn dispatch_after_card_played(state: &mut CombatState, ctx: &CardEventCtx) -
     if state.relics.is_empty() {
         return EffectResult::NotImplemented;
     }
-    if regent_out_of_hooks(state) {
+    if dead_out_of_hooks(state) {
         return EffectResult::NotImplemented;
     }
     // EQUIP order, not `RelicId` order: C# `Hook.AfterCardPlayed` walks
@@ -3107,7 +3107,7 @@ pub fn dispatch_after_card_played_from(
     from: usize,
     stop: impl Fn(&CombatState) -> bool,
 ) -> Option<usize> {
-    if is_empty_after_card_played() || state.relics.is_empty() || regent_out_of_hooks(state) {
+    if is_empty_after_card_played() || state.relics.is_empty() || dead_out_of_hooks(state) {
         return None;
     }
     let calls: smallvec::SmallVec<[AfterCardPlayedFn; 8]> = if let Some((frozen, order)) =

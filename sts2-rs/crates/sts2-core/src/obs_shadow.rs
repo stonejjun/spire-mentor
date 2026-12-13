@@ -103,13 +103,15 @@ pub struct CombatObsShadow {
     /// Refreshed only while an Ember Tea is held (the only time it is read).
     pub ember_tea_granted: bool,
     /// Stars gained this combat (C# `StarsModifiedEntry` with a positive
-    /// amount). The three star tallies are kept for the Regent only: the
-    /// other characters' frames sample the star count instead.
+    /// amount). The three star tallies are kept for the characters of
+    /// `exact_rules` only: the others' frames sample the star count instead.
     pub stars_gained: i32,
     /// Stars lost this combat (negative `StarsModifiedEntry` amounts).
     pub stars_lost: i32,
     /// Stars lost since the current player turn started.
     pub stars_lost_this_turn: i32,
+    /// The Necrobinder's summons of this combat, added up (C# `SummonedEntry`).
+    pub summoned: i32,
     /// The Regent's once-a-turn relics already used in the turn the player
     /// died in ([`MINI_REGENT_USED`], [`REGALITE_USED`], [`MUSIC_BOX_USED`]). A lost fight has no
     /// `AfterCombatEnd` in C#, so the final screen still shows them used,
@@ -132,6 +134,7 @@ impl Default for CombatObsShadow {
             stars_gained: 0,
             stars_lost: 0,
             stars_lost_this_turn: 0,
+            summoned: 0,
             used_at_death: 0,
         }
     }
@@ -160,7 +163,7 @@ impl CombatObsShadow {
         }
     }
 
-    /// Keep what a lost fight's teardown is about to clear (the Regent only).
+    /// Keep what a lost fight's teardown is about to clear (`exact_rules` only).
     pub(crate) fn note_death(c: &mut CombatState) {
         // `|=`: a later end-of-fight check finds the counters already re-armed.
         c.obs_shadow.used_at_death |= Self::used_this_turn(c);
@@ -171,7 +174,7 @@ impl CombatObsShadow {
     /// other characters.
     #[must_use]
     pub fn used_this_turn(c: &CombatState) -> u8 {
-        if c.player.character != Some(crate::potions::CharacterId::Regent) {
+        if !c.player.character.is_some_and(crate::potions::CharacterId::exact_rules) {
             return 0;
         }
         c.relics.iter().filter(|r| r.counter != 0).fold(0, |used, r| {

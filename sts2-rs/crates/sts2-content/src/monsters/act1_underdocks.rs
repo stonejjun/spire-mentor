@@ -1217,7 +1217,7 @@ fn living_fog_advanced_gas_effect(state: &mut CombatState, _owner: sts2_core::Cr
 ///
 /// From v0.114.0 at the latest the bomb's slot recycles too:
 /// `MonsterModel.PerformMove` removes a performer that died in its own move
-/// once the move is over. Only the Regent's fights follow that; the other
+/// once the move is over. Only fights under `exact_rules` follow that; the other
 /// characters' recorded games keep five bombs per combat.
 const LIVING_FOG_BOMB_SLOTS: usize = 5;
 
@@ -1248,7 +1248,7 @@ fn living_fog_bloat_effect(state: &mut CombatState, owner: sts2_core::CreatureUi
     // (`LivingFog.cs:91-97`). Counts the dead, per the slot-retention note on
     // `LIVING_FOG_BOMB_SLOTS`. In the Regent's fights a dead bomb's slot is
     // free again, as it is in v0.114.0 and v0.115.0.
-    let recycled = state.player.character == Some(sts2_core::potions::CharacterId::Regent);
+    let recycled = state.player.character.is_some_and(sts2_core::potions::CharacterId::exact_rules);
     let bombs_placed = state
         .enemy_uids
         .iter()

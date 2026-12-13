@@ -664,7 +664,10 @@ pub fn apply_truncated_zero_power_to_player(state: &mut CombatState, kind: Power
         // Frail takes the first one's empty Block Next Turn away (lockstep Silent
         // 4175 v0.114.0). Gated to the Silent, like the Envenom fix in `damage`.
         if let Some((pid, 0)) = held {
-            if state.player.character == Some(crate::potions::CharacterId::Silent)
+            if matches!(
+                state.player.character,
+                Some(crate::potions::CharacterId::Silent | crate::potions::CharacterId::Necrobinder)
+            )
                 && !crate::combat_loop::combat_is_ending(state)
             {
                 state.drop_power(pid);
@@ -2202,6 +2205,9 @@ fn apply_power_to_creature_with_applier_inner(
     allow_dead: bool,
     cardless: bool,
 ) {
+    if kind == PowerKind::Doom && applier.is_some() && applier == state.player.creature_uid {
+        note_doom_restacked(state, target_uid);
+    }
     if amount <= 0 {
         return;
     }
@@ -2543,7 +2549,34 @@ pub fn apply_power_to_enemy(
     if doom_landed {
         state.combat_log.doom_applied_by_player_this_turn = true;
     }
+    if kind == PowerKind::Doom {
+        note_doom_restacked(state, target_uid);
+    }
     apply_power_to_creature(state, target_uid, kind, amount);
+}
+
+/// The player applies Doom to a creature that already has some: C#
+/// `PowerCmd.ModifyAmount` writes its `PowerReceivedEntry` whatever is left of
+/// the amount, so a Blight Strike that deals 0 damage or a stack an Artifact
+/// takes still counts as Doom applied this turn (Death's Door). Only a
+/// Necrobinder's fights follow it: the other characters keep the handling
+/// their recorded games have.
+fn note_doom_restacked(state: &mut CombatState, target_uid: CreatureUid) {
+    if state.player.character == Some(crate::potions::CharacterId::Necrobinder)
+        && !state.is_over
+        && state.creatures.iter().any(|c| {
+            c.id == target_uid.0
+                && c.current_hp > 0
+                && c.powers.iter().any(|uid| {
+                    state
+                        .powers
+                        .get_by_id(uid.0)
+                        .is_some_and(|p| p.kind == PowerKind::Doom && p.amount > 0)
+                })
+        })
+    {
+        state.combat_log.doom_applied_by_player_this_turn = true;
+    }
 }
 
 /// Set / overwrite a `combat_vars` slot on the card identified by `card_uid`.
@@ -7146,6 +7179,37 @@ mod tests {
             state.combat_log.doom_applied_by_player_this_turn,
             "a landed Doom arms DeathsDoor's 3x block"
         );
+    }
+
+    /// C# `PowerCmd.ModifyAmount` records the Doom a creature already has being
+    /// stacked by 0, or by an amount its Artifact takes; a first application
+    /// of 0 records nothing. Only a Necrobinder's fights follow it.
+    #[test]
+    fn doom_stacked_by_nothing_still_arms_deaths_door() {
+        use crate::potions::CharacterId;
+        for (who, restacked) in [(CharacterId::Necrobinder, true), (CharacterId::Fool, false)] {
+            for artifact in [false, true] {
+                let (mut state, uid) = fresh_state_with_one_enemy();
+                state.player.character = Some(who);
+                let amount = if artifact { 3 } else { 0 };
+                if artifact {
+                    apply_power_to_enemy(&mut state, uid, PowerKind::Artifact, 1);
+                    apply_power_to_enemy(&mut state, uid, PowerKind::Doom, 3);
+                } else {
+                    apply_power_to_enemy(&mut state, uid, PowerKind::Doom, 0);
+                }
+                assert!(!state.combat_log.doom_applied_by_player_this_turn, "{who:?} {artifact}: the first");
+                apply_power_to_enemy(&mut state, uid, PowerKind::Doom, 10);
+                assert!(state.combat_log.doom_applied_by_player_this_turn);
+                state.combat_log.doom_applied_by_player_this_turn = false;
+                if artifact {
+                    apply_power_to_enemy(&mut state, uid, PowerKind::Artifact, 1);
+                }
+                apply_power_to_enemy(&mut state, uid, PowerKind::Doom, amount);
+                assert_eq!(state.combat_log.doom_applied_by_player_this_turn, restacked, "{who:?} {artifact}");
+                assert!(state.powers.iter().any(|p| p.kind == PowerKind::Doom && p.amount == 10));
+            }
+        }
     }
 
     /// Bead `sts2-rs-zdjjx`: Artifact only guards against debuffs — a buff

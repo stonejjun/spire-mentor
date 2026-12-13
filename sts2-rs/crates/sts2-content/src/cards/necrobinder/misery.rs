@@ -63,8 +63,21 @@ pub(crate) fn play_misery(state: &mut CombatState, target: Option<CreatureUid>) 
     // decides which copy an Artifact on the receiving enemy negates
     // (Necrobinder full seed 2643).
     let mut original_debuffs = original_debuffs;
-    original_debuffs
-        .sort_by_key(|(k, _, _)| u8::from(sts2_core::afflictions::is_temporary_power_debuff(*k)));
+    if state.player.character == Some(sts2_core::potions::CharacterId::Necrobinder) {
+        // Only that pair trades places: a debuff stacked after it (Hang) stays
+        // behind it in the copies too (lockstep Necrobinder 30299 v0.115.0).
+        for i in 1..original_debuffs.len() {
+            if original_debuffs[i].0 == PowerKind::Strength
+                && sts2_core::afflictions::is_temporary_power_debuff(original_debuffs[i - 1].0)
+            {
+                original_debuffs.swap(i - 1, i);
+            }
+        }
+    } else {
+        original_debuffs.sort_by_key(|(k, _, _)| {
+            u8::from(sts2_core::afflictions::is_temporary_power_debuff(*k))
+        });
+    }
 
     // 2. Deal the attack damage to the target.
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));

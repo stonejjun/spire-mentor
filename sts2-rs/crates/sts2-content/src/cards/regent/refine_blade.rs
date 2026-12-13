@@ -9,9 +9,9 @@ pub(crate) fn play_refine_blade(state: &mut CombatState, _t: Option<CreatureUid>
     // C# RefineBlade.cs OnUpgrade bumps ForgeVar 9->13; EnergyVar(1)
     // is not upgrade-scaled. Bead `sts2-rs-a3428`.
     // C# forges first, so Arsenal's Strength for the created blade lands
-    // before the energy power. Only the Regent's own plays are reordered:
+    // before the energy power. Only plays under `exact_rules` are reordered:
     // the other characters' recorded trajectories keep the old order.
-    let forge_first = state.player.character == Some(sts2_core::potions::CharacterId::Regent);
+    let forge_first = state.player.character.is_some_and(sts2_core::potions::CharacterId::exact_rules);
     if !forge_first {
         apply_power_to_player(state, PowerKind::EnergyNextTurn, 1);
     }

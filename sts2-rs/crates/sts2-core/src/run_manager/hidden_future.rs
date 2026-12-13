@@ -144,6 +144,7 @@ impl RunManager {
             reward_screen: _,            // public (card rewards' options are in the frame)
             outer_reward_screens: _,     // public
             reward_screen_must_take: _,  // public
+            reward_removal_cancelable: _, // public (the open pick)
             explicit_combat_reward_proceed: _, // configuration
             card_reward_from_custom_screen: _, // public
             card_reward_reroll: _,       // public

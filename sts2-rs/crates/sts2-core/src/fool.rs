@@ -840,7 +840,7 @@ pub fn on_creature_escape(state: &mut CombatState, fled: CreatureUid) {
 ///
 /// `AddInternal` only grants it while combat is in progress, and the deck is
 /// dealt into the draw pile before that: a Shoot card of the deck gives no
-/// slot until it first leaves the draw pile. Only the Regent's fights follow
+/// slot until it first leaves the draw pile. Only fights under `exact_rules` follow
 /// that ([`note_shoot_drawn`] makes the slot for good at the draw); another
 /// character's recorded games have the slot from the first turn.
 #[must_use]
@@ -851,7 +851,7 @@ pub fn shoot_slot_pending(state: &CombatState) -> bool {
     }
     match state.player.character {
         Some(CharacterId::Fool) => true,
-        Some(CharacterId::Regent) => {
+        Some(who) if who.exact_rules() => {
             state.cards.holds_shoot_tag()
                 && state.cards.iter().any(|c| {
                     c.tags.contains(CardTag::Shoot)
@@ -868,7 +868,7 @@ pub fn shoot_slot_pending(state: &CombatState) -> bool {
 /// [`shoot_slot_pending`]).
 #[inline]
 pub(crate) fn note_shoot_drawn(state: &mut CombatState) {
-    if state.player.character == Some(crate::potions::CharacterId::Regent) && state.cards.holds_shoot_tag() {
+    if state.player.character.is_some_and(crate::potions::CharacterId::exact_rules) && state.cards.holds_shoot_tag() {
         sync_shoot_slot(state);
     }
 }

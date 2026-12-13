@@ -949,6 +949,12 @@ pub struct RunManager {
     /// (`RewardsSet.WithSkippingDisallowed`, Neow's Bones, GH #1641): the
     /// player must take every reward; no skip, no proceed.
     reward_screen_must_take: bool,
+    /// A `CardRemovalReward` taken off the reward screen has its deck pick
+    /// open, and the pick may still be closed unused (C#
+    /// `RewardSynchronizer.DoUnsyncedCardRemoval`: `Cancelable = true`).
+    /// Only a Necrobinder's run sets it (Forbidden Grimoire is their card);
+    /// the other characters keep the forced pick their recorded runs have.
+    reward_removal_cancelable: bool,
     explicit_combat_reward_proceed: bool,
     /// The open card pick came off a custom (non-combat) reward screen (an
     /// [`Self::set_explicit_combat_reward_proceed`] run).
@@ -1374,6 +1380,7 @@ impl RunManager {
             reward_screen: None,
             outer_reward_screens: Vec::new(),
             reward_screen_must_take: false,
+            reward_removal_cancelable: false,
             explicit_combat_reward_proceed: false,
             card_reward_from_custom_screen: false,
             card_reward_reroll: None,
@@ -2440,9 +2447,12 @@ impl RunManager {
             // see `RunState::removal_offer_order`. `do_remove_deck_card_at` maps
             // it back. Bead: deck-removal curse-front parity (RP94).
             let n = self.run_state.removal_offer_order().len();
-            return (0..n)
-                .map(|idx| RunAction::RemoveDeckCard { idx })
-                .collect();
+            let mut actions: Vec<RunAction> =
+                (0..n).map(|idx| RunAction::RemoveDeckCard { idx }).collect();
+            if self.deck_select_cancelable() {
+                actions.push(RunAction::ConfirmDeckSelection);
+            }
+            return actions;
         }
         // Interactive deck upgrade (Pomander) preempts the current phase's
         // actions the same way removals do. C# `FromDeckForUpgrade` only lets
@@ -5525,7 +5535,17 @@ impl RunManager {
         while i < self.run_state.pending_rewards.len() {
             let item = match &self.run_state.pending_rewards[i] {
                 Reward::Card(r) if !r.options.is_empty() => ScreenReward::Card(r.clone()),
-                Reward::RemoveCard { count } => ScreenReward::CardRemoval(*count),
+                Reward::RemoveCard { count } => {
+                    let count = *count;
+                    // One `CardRemovalReward` per Grimoire stack, each its own
+                    // entry (`ForbiddenGrimoirePower.AfterCombatEnd`).
+                    if count > 1 && self.offers_single_removals() {
+                        items.extend((1..count).map(|_| ScreenReward::CardRemoval(1)));
+                        ScreenReward::CardRemoval(1)
+                    } else {
+                        ScreenReward::CardRemoval(count)
+                    }
+                }
                 Reward::Potion(p) if !p.direct && p.potion_kind.is_some() => {
                     ScreenReward::Potion(p.potion_kind.expect("checked"))
                 }
@@ -5744,6 +5764,15 @@ impl RunManager {
         true
     }
 
+    /// Whether the reward screen lists card removals one by one, each with a
+    /// pick that can be closed unused. The engine lumps them into one forced
+    /// batch for the characters whose recorded runs have it that way.
+    fn offers_single_removals(&self) -> bool {
+        self.run_state.character_id == crate::potions::CharacterId::Necrobinder
+            && self.run_state.interactive_card_removal
+            && self.run_state.deck_select_screens
+    }
+
     /// Take one reward off the screen: C# `Reward.OnSelect`, as the
     /// auto-collect path grants it.
     fn take_screen_reward(&mut self, reward: crate::runstate::ScreenReward) {
@@ -5775,6 +5804,8 @@ impl RunManager {
                     self.run_state.deck_pick_manual_confirm = true;
                 }
                 let _ = self.run_state.remove_cards_from_deck(count as usize);
+                self.reward_removal_cancelable = self.offers_single_removals()
+                    && self.run_state.pending_deck_removals > 0;
             }
             ScreenReward::Card(reward) => {
                 // `CardReward.OnSelect` opens its pick; a pick or a skip
@@ -6989,6 +7020,7 @@ impl RunManager {
         // Deferring kept them out of the removal `card_select` pool so the
         // offering matched C#. Bead `sts2-rs-1hiht`.
         if self.run_state.pending_deck_removals == 0 {
+            self.reward_removal_cancelable = false;
             self.run_state.pending_removal_basic_tag = None;
             if std::mem::take(&mut self.run_state.pending_removal_paels_tooth) {
                 // `PaelsTooth.AfterObtained` orders the picks by `Id.Entry`
@@ -7644,6 +7676,9 @@ impl RunManager {
         if rs.cook_select_open {
             return rs.deck_select_picked.is_empty();
         }
+        if rs.pending_deck_removals > 0 && self.reward_removal_cancelable {
+            return true;
+        }
         self.phase == Phase::RestSite
             && !self.deck_pick_pending()
             && rs
@@ -7714,6 +7749,13 @@ impl RunManager {
     /// Cancel Smith's or Cook's select (GH #1619): back to the campfire, the
     /// option unused.
     fn cancel_deck_select(&mut self) -> ActionResult {
+        if std::mem::take(&mut self.reward_removal_cancelable) {
+            // The reward is spent all the same (the host offers it once).
+            self.run_state.pending_deck_removals = 0;
+            self.run_state.deck_pick_manual_confirm = false;
+            self.settle_after_deck_pick();
+            return ActionResult::Advanced;
+        }
         let rs = &mut self.run_state;
         if rs.cook_select_open {
             rs.cook_select_open = false;

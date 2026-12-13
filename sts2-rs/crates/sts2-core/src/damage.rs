@@ -1480,7 +1480,10 @@ pub(crate) fn hit_tail_hooks(state: &mut CombatState, tail: &HitTail) {
     // Shell (or Buffer) absorbs whole puts no Poison on the target (lockstep
     // Silent 2235 v0.114.0). Gated to the Silent: the Fool, who can be dealt an
     // Envenom, keeps its frozen trajectories.
-    let poisoning = if state.player.character == Some(crate::potions::CharacterId::Silent) {
+    let poisoning = if matches!(
+        state.player.character,
+        Some(crate::potions::CharacterId::Silent | crate::potions::CharacterId::Necrobinder)
+    ) {
         hp_loss
     } else {
         unblocked

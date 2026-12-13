@@ -2813,16 +2813,7 @@ fn apply_dealhploss(
                 // SLITHERING_STRANGLER_NORMAL: C# revived to 12, Rust died at
                 // 0 with the potion still in the belt). Same shape as the
                 // Gambit fix above.
-                let mut prevented = crate::combat_loop::try_fairy_in_a_bottle_prevent_death(state);
-                if !prevented || state.player.current_hp <= 0 {
-                    prevented = crate::relic_effects::dispatch_should_die_late(state) || prevented;
-                }
-                if !prevented || state.player.current_hp <= 0 {
-                    // C# `RemoveAllPowersAfterDeath` on player death — this is
-                    // the path the Constrict/Poison/Thorns end-of-turn
-                    // self-damage takes (bead `sts2-rs-2e9q2`).
-                    let _ = crate::coop::seated_player_died(state);
-                }
+                player_hp_ran_out(state);
             }
         }
         CreatureRef::Ally(idx) => {
@@ -2844,6 +2835,20 @@ fn apply_dealhploss(
         }
         // No creature to reflect onto — drop the tick.
         CreatureRef::Nobody => {}
+    }
+}
+
+/// The seated player stands at 0 HP: ask the death-prevention ladder, then die.
+fn player_hp_ran_out(state: &mut CombatState) {
+    let mut prevented = crate::combat_loop::try_fairy_in_a_bottle_prevent_death(state);
+    if !prevented || state.player.current_hp <= 0 {
+        prevented = crate::relic_effects::dispatch_should_die_late(state) || prevented;
+    }
+    if !prevented || state.player.current_hp <= 0 {
+        // C# `RemoveAllPowersAfterDeath` on player death — this is
+        // the path the Constrict/Poison/Thorns end-of-turn
+        // self-damage takes (bead `sts2-rs-2e9q2`).
+        let _ = crate::coop::seated_player_died(state);
     }
 }
 
@@ -2907,6 +2912,16 @@ pub fn doom_kill(state: &mut CombatState, target: CreatureRef) {
         CreatureRef::Enemy(uid) => {
             let _ = crate::damage::apply_damage_direct_kill(state, target, uid, current_hp, props);
         }
+        // Nor is it damage: Intangible and Buffer do not stop it, and the combat
+        // history keeps no `DamageReceivedEntry` a revived player could be shown.
+        // Other characters keep their recorded handling below.
+        CreatureRef::Player
+            if state.player.character == Some(crate::potions::CharacterId::Necrobinder) =>
+        {
+            state.player.current_hp = 0;
+            state.sync_creature_block_and_hp_from_player();
+            player_hp_ran_out(state);
+        }
         CreatureRef::Player | CreatureRef::Ally(_) => {
             // The direct HP zero skips `ModifyHpLostAfterOsty` too, so Tungsten
             // Rod's -1 must not leave a doomed player at 1 HP (LS08575: Doom 33
@@ -2928,7 +2943,12 @@ pub fn doom_kill(state: &mut CombatState, target: CreatureRef) {
     // ally surface) has no uid and broadcasts nothing — matching the prior
     // bare-tick fallback. The lone consumer (BookRepairKnife) heals per
     // non-player victim, so a player victim is a no-op.
-    if creature_ref_current_hp(state, target) <= 0 {
+    // C# passes the list of doomed creatures on whatever became of them, so a
+    // Waterfall Giant that stands up again (Steam Eruption) still counts for the
+    // knife. Other characters keep their recorded handling.
+    if creature_ref_current_hp(state, target) <= 0
+        || state.player.character == Some(crate::potions::CharacterId::Necrobinder)
+    {
         if let Some(victim) = target.to_creature_uid(state) {
             let ctx = crate::relic_effects::DiedToDoomCtx { victim };
             // Non-blocking, with no `WhenAll` (Hook.cs:628-642 v0.107.1).
@@ -4744,6 +4764,14 @@ fn relic_modify_damage_multiplicative(
             // dealer must be a creature with at least as much
             // Doom stack as remaining current_hp.
             if owner != Some(ctx.target) {
+                return DamageMul::ONE;
+            }
+            // C# `UndyingSigil.ModifyDamageMultiplicative` also asks for
+            // `props.IsPoweredAttack()`: the Thorns of a doomed enemy hit in
+            // full. Other characters keep their recorded handling.
+            if !ctx.props.is_powered()
+                && state.player.character == Some(crate::potions::CharacterId::Necrobinder)
+            {
                 return DamageMul::ONE;
             }
             let Some(doom) = creature_power_amount(state, ctx.dealer, PowerKind::Doom) else {
@@ -12593,10 +12621,10 @@ fn react_monarchs_gaze(state: &mut CombatState, ctx: &DamageCtx) {
                         }
                     };
                     // `BeforeApplied` drains the Strength before the power
-                    // lands. Only the Regent's fights use that order here:
+                    // lands. Only fights under `exact_rules` use that order here:
                     // the other characters' recorded frames keep the old one.
                     let drain_first =
-                        state.player.character == Some(crate::potions::CharacterId::Regent);
+                        state.player.character.is_some_and(crate::potions::CharacterId::exact_rules);
                     if drain_first {
                         drain(state);
                     }
@@ -18527,6 +18555,43 @@ fn ki_verse_counts(state: &CombatState, tags: crate::cards::CardTags) -> bool {
         tags.contains(CardTag::Wah) || tags.contains(CardTag::Cho)
     } else {
         tags.has_melody()
+    }
+}
+
+/// An armed Oblivion at the start of an `AfterCardPlayed` walk: its power id,
+/// the marked enemy and the Doom it owes for the card.
+pub(crate) type ArmedOblivions = SmallVec<[(std::num::NonZeroU32, CreatureUid, i32); 2]>;
+
+/// The armed Oblivions an `AfterCardPlayed` walk starts with, for
+/// [`grant_doom_of_lost_oblivions`]. Only a Necrobinder's fights follow C#
+/// here; the other characters keep the handling their recorded games have.
+pub(crate) fn armed_oblivions(state: &CombatState) -> ArmedOblivions {
+    if state.player.character != Some(crate::potions::CharacterId::Necrobinder)
+        || !power_kind_live(state, PowerKind::Oblivion)
+    {
+        return SmallVec::new();
+    }
+    state
+        .creatures
+        .iter()
+        .flat_map(|c| c.powers.iter().map(move |pu| (pu.0, CreatureUid(c.id))))
+        .filter_map(|(id, owner)| {
+            let p = state.powers.get_by_id(id)?;
+            (p.kind == PowerKind::Oblivion && p.counter > 0).then_some((id, owner, p.counter))
+        })
+        .collect()
+}
+
+/// C# collects the walk's listeners up front (`CombatState.IterateHookListeners`
+/// fills a list), so an Oblivion whose owner died earlier in the same walk
+/// (Haunt's hit) and stood up again (Waterfall Giant) still grants its Doom.
+pub(crate) fn grant_doom_of_lost_oblivions(state: &mut CombatState, marked: &ArmedOblivions) {
+    for &(id, owner, amount) in marked {
+        let standing = state.creatures.iter().any(|c| c.id == owner.0 && c.current_hp > 0);
+        if standing && state.powers.get_by_id(id).is_none() {
+            let applier = state.player.creature_uid;
+            crate::card_effects::apply_power_to_creature_with_applier(state, owner, PowerKind::Doom, amount, applier);
+        }
     }
 }
 

@@ -6840,7 +6840,7 @@ impl CombatState {
             .player
             .stars_gained_this_turn
             .saturating_add(amount_u32);
-        if self.player.character == Some(crate::potions::CharacterId::Regent) {
+        if self.player.character.is_some_and(crate::potions::CharacterId::exact_rules) {
             self.obs_shadow.note_stars(amount);
         }
         // `BlackHolePower.AfterStarsGained` (C# `BlackHolePower.cs`): a
@@ -7158,7 +7158,7 @@ impl CombatState {
             return 0;
         }
         self.player.stars -= spent;
-        if self.player.character == Some(crate::potions::CharacterId::Regent) {
+        if self.player.character.is_some_and(crate::potions::CharacterId::exact_rules) {
             self.obs_shadow.note_stars(-spent);
         }
         let ctx = crate::hooks::StarsSpentCtx { amount: spent };
@@ -7735,6 +7735,10 @@ impl CombatState {
     pub fn summon_osty(&mut self, amount: i32) -> Option<CreatureUid> {
         if amount <= 0 {
             return self.player.pet_uid;
+        }
+        if self.player.character == Some(crate::potions::CharacterId::Necrobinder) {
+            let all = &mut self.obs_shadow.summoned;
+            *all = all.saturating_add(amount);
         }
         // C# `OstyCmd.Summon` (`OstyCmd.cs`) fires `Hook.AfterSummon` on
         // EVERY non-zero-amount path — including the already-alive

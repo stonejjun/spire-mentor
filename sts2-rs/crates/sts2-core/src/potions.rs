@@ -43,6 +43,17 @@ pub enum CharacterId {
     Fool,
 }
 
+impl CharacterId {
+    /// This character's fights follow the C# build in the details found after
+    /// the Fool's and the Silent's games were recorded (power order on a
+    /// corpse, a dead player's relics, Living Fog's bomb slots, ...). The
+    /// other characters keep the older handling their pinned games have.
+    #[must_use]
+    pub const fn exact_rules(self) -> bool {
+        matches!(self, Self::Regent | Self::Necrobinder)
+    }
+}
+
 /// Potion rarity bucket. Mirrors
 /// `sts2-rl-agent@01c094d:sts2_env/core/enums.py::PotionRarity` exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

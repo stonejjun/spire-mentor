@@ -296,7 +296,7 @@ fn reset_void_form_play_tally(state: &mut CombatState) {
 /// to the post-apply `Amount` is the same gate without the huge value. The
 /// Regent's tally takes the C# value: the power's hover shows it.
 pub fn void_form_spend_this_turn(state: &mut CombatState) {
-    let floor = if state.player.character == Some(crate::potions::CharacterId::Regent) {
+    let floor = if state.player.character.is_some_and(crate::potions::CharacterId::exact_rules) {
         999_999_999
     } else {
         0
@@ -7420,10 +7420,10 @@ pub fn apply_damage_to_player_src(
     };
     state.player.block -= absorbed;
     // The dry run split the hit too: block the hook spent (Thorns kills an
-    // Explosive attacker) does not raise the HP loss. Only the Regent's fights
+    // Explosive attacker) does not raise the HP loss. Only fights under `exact_rules`
     // read the dry run's split; the others' are pinned as they were.
     let soaked = match pre_absorbed {
-        Some(pre) if state.player.character == Some(crate::potions::CharacterId::Regent) => pre,
+        Some(pre) if state.player.character.is_some_and(crate::potions::CharacterId::exact_rules) => pre,
         _ => absorbed,
     };
     let unblocked = (damage_remaining - soaked).max(0);
@@ -9349,6 +9349,7 @@ fn after_card_played_buses_from(
     // listener deals damage — Panache's 5th-card AoE (PanachePower.cs:39-58)
     // hits the fresh block (Regent full seed 3474, v0.111.0).
     hooks::grant_latched_skittish(state);
+    let marked = hooks::armed_oblivions(state);
     // C# `IterateHookListeners` (CombatState.cs:117-137): the seated player's
     // powers, then that player's relics, then the other creatures' powers.
     // `BlackHolePower.AfterCardPlayed` — the stars this play spent deal the
@@ -9419,6 +9420,7 @@ fn after_card_played_buses_from(
         }
     }
     after_card_played_after_relics(state, hook_ctx);
+    hooks::grant_doom_of_lost_oblivions(state, &marked);
     None
 }
 

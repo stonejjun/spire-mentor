@@ -31,9 +31,9 @@ pub(crate) fn play_beat_into_shape(
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
     // The forge is worked out after the hit. A hit that kills the Magi Knight
     // ends its Dampen, so the card is back to its upgraded numbers by then.
-    // Only the Regent's fights do this; another character's recorded games
+    // Only fights under `exact_rules` do this; another character's recorded games
     // keep the numbers from before the hit.
-    if state.player.character == Some(sts2_core::potions::CharacterId::Regent) {
+    if state.player.character.is_some_and(sts2_core::potions::CharacterId::exact_rules) {
         forge = forge / before * per_hit(state);
     }
     let _ = forge_from_card(state, forge);
