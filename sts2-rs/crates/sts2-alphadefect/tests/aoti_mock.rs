@@ -13,7 +13,7 @@ use fool_alphadefect_adapter::obs::{Frame, ObsState};
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::aoti::{frames, Aoti};
-use sts2_alphadefect::model::{Model, Output, Tactical};
+use sts2_alphadefect::model::{Model, ObsFormat, Output, Tactical};
 use sts2_core::{GameMode, GameVersion};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/aoti");
@@ -59,6 +59,14 @@ fn export(name: &str, buckets: &[[usize; 5]]) -> PathBuf {
         "buckets": buckets});
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     dir
+}
+
+/// Rewrite the manifest in `dir`.
+fn edit_manifest(dir: &Path, edit: impl Fn(&mut Value)) {
+    let path = dir.join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut m);
+    std::fs::write(path, m.to_string()).unwrap();
 }
 
 /// The parity fixture's frames, as many as there are.
@@ -270,4 +278,70 @@ fn games_are_the_same_four_at_a_time() {
     });
     let [loads, frees, _] = counts(&dir);
     assert_eq!(loads, frees);
+}
+
+/// The observation format through [`Model`]: a manifest's `obs_format` is held
+/// to, one without it is format 27 until the caller says 28, and every seat of
+/// a shared model takes frames of the format it was given. (`Model::eval` ends
+/// the process on a frame it cannot take, so the refusals are read off
+/// [`Aoti`].)
+#[test]
+fn the_observation_format_is_the_manifests_or_the_callers() {
+    let dir = export("obs-format", &BUCKETS);
+    let spec = format!("aoti:{}", dir.display());
+    let refused = |f: &Frame| {
+        let aoti = Aoti::open(dir.to_str().unwrap(), 1).unwrap().remove(0);
+        aoti.eval_many(&[f]).unwrap_err()
+    };
+    let old = real_frames().remove(0);
+    assert_eq!(old.header[0], 27);
+    let mut new = real_frames().remove(0);
+    new.header[0] = 28;
+
+    // No `obs_format`: 27, or what is asked.
+    assert!(refused(&new).contains("format 28, want 27"));
+    for mut model in Model::open_shared(&spec, 2).unwrap() {
+        model.set_cache(false);
+        assert_eq!(model.obs_format(), ObsFormat::default());
+        model.eval(&old).unwrap();
+        assert!(model.ask_obs_format(29).is_err());
+        model.ask_obs_format(28).unwrap();
+        assert_eq!(
+            model.obs_format(),
+            ObsFormat {
+                ver: 28,
+                stated: false
+            }
+        );
+        // This would end the process had the seat's contract stayed at 27.
+        model.eval(&new).unwrap();
+    }
+
+    edit_manifest(&dir, |m| m["obs_format"] = 28.into());
+    assert!(refused(&old).contains("format 27, want 28"));
+    let mut model = Model::open(&spec, Path::new("")).unwrap();
+    assert_eq!(
+        model.obs_format(),
+        ObsFormat {
+            ver: 28,
+            stated: true
+        }
+    );
+    model.eval(&new).unwrap();
+    assert_eq!(
+        model.ask_obs_format(27).unwrap_err(),
+        "observation format 27 for a model of format 28"
+    );
+    model.ask_obs_format(28).unwrap();
+    assert_eq!(
+        model.obs_format(),
+        ObsFormat {
+            ver: 28,
+            stated: true
+        }
+    );
+
+    edit_manifest(&dir, |m| m["obs_format"] = 29.into());
+    let e = Model::open(&spec, Path::new("")).unwrap_err();
+    assert!(e.contains("observation format 29"), "{e}");
 }

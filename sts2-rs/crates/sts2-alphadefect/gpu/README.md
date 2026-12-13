@@ -80,6 +80,10 @@ A checkpoint whose `config.model.tactical_calc` is 1 or 2 reads the tactical ext
 - **Server.** `--impl auto` (the default) sends a checkpoint with layers `BatchFrameNet` does not have (`POLICY_ONLY` in `infer_server.py`: `tactical_calc`, `domain_calc`, `xmem_attn`, `typed_stem`, …) through `--impl policy`: `sts2eval.policy_batch.BatchPolicy` from `AlphaDefect-Public` (`game-v0.114.0`, `b74e355` or later) behind this file's socket loop. Precision is `fp32_strict` (`--bf16` or `--dtype bf16`: `bf16_trunk`). `--stage-b`, `--selftest`, `--no-graphs`, `--length-batching` and `tf32` are batch-path flags.
 - **Adapter.** Build against an adapter whose `Host::observe` fills the block (`rust-adapter` `feat/adinfer2`).
 
+## Checkpoints of observation format 28
+
+The hello names the frame widths, not the observation format, and formats 27 and 28 have the same widths. Give `run_eval` `--obs-format 28` for a server whose checkpoint was trained on format 28: the frames' header 0 then says so. The `--impl policy` server refuses a frame of another format than its checkpoint's; do not rely on the batch path to notice. A compiled checkpoint (`--infer aoti:`) whose `manifest.json` has `obs_format` needs no flag.
+
 ## Measured (2026-11-29, Vast 4×RTX 4090, EPYC 7663 224 vCPU)
 
 **Agreement with tract.**

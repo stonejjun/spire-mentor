@@ -42,6 +42,8 @@ pub struct Model {
     /// Outputs of frames already evaluated ([`FrameCache`]).
     cache: std::sync::Mutex<FrameCache>,
     tactical: Tactical,
+    /// [`Self::obs_format`].
+    format: ObsFormat,
 }
 
 /// The tactical extension block a model reads: a schema version of the
@@ -54,6 +56,62 @@ pub struct Tactical {
     /// (an ONNX export, a server or a manifest from before version 2) is
     /// version 1.
     pub stated: bool,
+}
+
+/// The observation formats a model can read: the adapter's
+/// [`obs::FORMAT_VERSION`] (27) and [`obs::FORMAT_NECRO`] (28). Their frames
+/// have the same widths; 28's values and combat-stat records differ.
+pub const OBS_FORMATS: [i32; 2] = [obs::FORMAT_VERSION, obs::FORMAT_NECRO];
+
+/// The observation format (header 0) of the frames a model reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObsFormat {
+    /// One of [`OBS_FORMATS`].
+    pub ver: i32,
+    /// The model named it. One that does not (an ONNX export, a remote
+    /// server, a manifest without `obs_format`) is read as format 27.
+    pub stated: bool,
+}
+
+impl Default for ObsFormat {
+    /// A model that names no format.
+    fn default() -> Self {
+        Self {
+            ver: obs::FORMAT_VERSION,
+            stated: false,
+        }
+    }
+}
+
+impl ObsFormat {
+    /// A model that names format `ver`.
+    ///
+    /// # Errors
+    ///
+    /// A format that is not one of [`OBS_FORMATS`].
+    pub fn stated(ver: i64) -> Result<Self, String> {
+        OBS_FORMATS
+            .into_iter()
+            .find(|&f| i64::from(f) == ver)
+            .map(|ver| Self { ver, stated: true })
+            .ok_or_else(|| format!("observation format {ver}, this build has {OBS_FORMATS:?}"))
+    }
+
+    /// `ver` in place of the assumed format.
+    ///
+    /// # Errors
+    ///
+    /// Not one of [`OBS_FORMATS`], or another than the model states.
+    pub fn asked(self, ver: i32) -> Result<Self, String> {
+        Self::stated(ver.into())?;
+        if self.stated && self.ver != ver {
+            return Err(format!(
+                "observation format {ver} for a model of format {}",
+                self.ver
+            ));
+        }
+        Ok(Self { ver, ..self })
+    }
 }
 
 impl Tactical {
@@ -449,6 +507,10 @@ impl Model {
     }
 
     fn with(backend: Backend) -> Self {
+        let format = match &backend {
+            Backend::Aoti(a) => a.obs_format(),
+            _ => ObsFormat::default(),
+        };
         let tactical = match &backend {
             Backend::Tract(_, sig) => Tactical::unstated(sig.tactical_calc),
             // The same file when ONNX Runtime has fallen back to tract.
@@ -460,6 +522,7 @@ impl Model {
         Self {
             backend,
             tactical,
+            format,
             calls: AtomicU64::new(0),
             eval_ns: AtomicU64::new(0),
             trips: AtomicU64::new(0),
@@ -620,6 +683,29 @@ impl Model {
     /// The model states another version, or reads no block.
     pub fn ask_tactical(&mut self, ver: u32) -> Result<(), String> {
         self.tactical = self.tactical.asked(ver)?;
+        Ok(())
+    }
+
+    /// The observation format of the frames the model reads: the hosts that
+    /// encode them must write it (`ObsState::set_format`). Only a compiled
+    /// checkpoint's manifest states one; the others are read as format 27
+    /// unless the caller says otherwise ([`Self::ask_obs_format`]).
+    #[must_use]
+    pub fn obs_format(&self) -> ObsFormat {
+        self.format
+    }
+
+    /// Give a model that does not state its format `ver` instead of 27
+    /// ([`ObsFormat::asked`]).
+    ///
+    /// # Errors
+    ///
+    /// The model states another format, or `ver` is none this build has.
+    pub fn ask_obs_format(&mut self, ver: i32) -> Result<(), String> {
+        self.format = self.format.asked(ver)?;
+        if let Backend::Aoti(a) = &mut self.backend {
+            a.set_obs_format(self.format);
+        }
         Ok(())
     }
 
@@ -1203,7 +1289,7 @@ fn eval_tract(plan: &Plan, f: &Frame, sig: Signature) -> Result<Output, String> 
 
 #[cfg(test)]
 #[path = "../tests/support/signature_onnx.rs"]
-mod signature_onnx;
+pub(crate) mod signature_onnx;
 
 #[cfg(test)]
 mod tactical_tests {

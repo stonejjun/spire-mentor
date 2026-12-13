@@ -129,6 +129,16 @@
 //! (`fool_alphadefect_adapter::obs::tac`). The record's `tactical_calc` is the
 //! version played.
 //!
+//! `--obs-format 27|28`: the observation format of the frames the runs are
+//! encoded in (`ObsState::set_format`), for a model that does not say. A
+//! compiled checkpoint's manifest may name it (`obs_format`), and then the
+//! frames follow it without the flag (naming another is an error, exit 2);
+//! otherwise (ONNX, a remote server, an export without the key) it is 27
+//! unless this flag says 28. Format 28 has 27's widths, with the
+//! self-damage and summons in candidate values, Ethereal cards in the
+//! end-turn forecast and combat-stat record 3, for every character. A record
+//! of a run in another format than 27 has `obs_format`.
+//!
 //! `--fight-net FILE` (별칭 `--net`)은 지정한 방에서 `boss2_eval`의 정책 C처럼
 //! 규칙 적용 후 세그먼트 탐색을 실행한다. 선택된 수순은 합법인 동안 따르고,
 //! 탐색이 변경을 제안하지 않으면 규칙 또는 greedy 결정을 유지한다.
@@ -168,7 +178,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::decision::Choice;
-use fool_alphadefect_adapter::obs::ObsState;
+use fool_alphadefect_adapter::obs::{ObsState, FORMAT_VERSION};
 use fool_alphadefect_adapter::run::RunChoice;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
@@ -225,6 +235,8 @@ struct Args {
     infer: String,
     /// `--tactical-calc`: the block's version, for a model that does not say.
     tactical_calc: Option<u32>,
+    /// `--obs-format`: the frames' format, for a model that does not say.
+    obs_format: Option<i32>,
     out: Option<PathBuf>,
     sims: u32,
     boss_sims: u32,
@@ -300,7 +312,7 @@ impl Args {
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--tactical-calc 1|2] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--tactical-calc 1|2] [--obs-format 27|28] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
@@ -330,6 +342,7 @@ fn parse_from(v: Vec<String>) -> Args {
         model: PathBuf::from("fool_v32260.onnx"),
         infer: "tract".into(),
         tactical_calc: None,
+        obs_format: None,
         out: None,
         // The live advisor's budgets (`serve::Settings`, SimAdvisor's flags).
         sims: 4000,
@@ -430,6 +443,13 @@ fn parse_from(v: Vec<String>) -> Args {
                 a.tactical_calc = match next().as_str() {
                     "1" => Some(1),
                     "2" => Some(2),
+                    _ => usage(),
+                }
+            }
+            "--obs-format" => {
+                a.obs_format = match next().as_str() {
+                    "27" => Some(27),
+                    "28" => Some(28),
                     _ => usage(),
                 }
             }
@@ -1992,6 +2012,19 @@ fn main() {
         };
         eprintln!("run_eval: tactical block version {} ({from})", tactical.ver);
     }
+    if let Some(ver) = args.obs_format {
+        for m in &mut models {
+            m.ask_obs_format(ver).unwrap_or_else(|e| {
+                eprintln!("run_eval: --obs-format {ver}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
+    let format = models[0].obs_format();
+    if format.ver != FORMAT_VERSION {
+        let from = if format.stated { "the model's" } else { "--obs-format; the model does not say" };
+        eprintln!("run_eval: observation format {} ({from})", format.ver);
+    }
     // A restarted shard resumes: the seeds its output already holds are done.
     let done: std::collections::BTreeSet<String> = args
         .out
@@ -2041,11 +2074,12 @@ fn main() {
     }
 }
 
-/// The encoder latches of a fresh process. A server that takes the tactical
-/// block (`ADINFER2`): every run's host, and so every search world copied from
-/// it, encodes it.
+/// The encoder latches of a fresh process, set for `model`: its observation
+/// format, and the tactical block if it takes one. Every run's host, and so
+/// every search world copied from it, encodes with them.
 fn first_latches(model: &Model) -> ObsState {
     let mut carry = ObsState::default();
+    carry.set_format(model.obs_format().ver);
     carry.set_tactical(model.tactical().ver);
     carry
 }
@@ -2076,6 +2110,10 @@ fn run_record(
     // The model read the tactical block, in this version.
     if model.tactical_calc() {
         rec["tactical_calc"] = json!(model.tactical().ver);
+    }
+    // A format after 27 is recorded; format 27 rows are unchanged.
+    if model.obs_format().ver != FORMAT_VERSION {
+        rec["obs_format"] = json!(model.obs_format().ver);
     }
     // A build after the baselines' is recorded; v0.114.0 rows are unchanged.
     if args.game_version != GameVersion::V0_114_0 {
@@ -2234,6 +2272,79 @@ mod tests {
             let p = parse(&format!("--tactical-calc {ver} --dread --character silent"));
             assert_eq!(p.tactical_calc, Some(ver));
             assert!(p.game_mode == GameMode::Dread && p.character == CharacterId::Silent);
+        }
+    }
+
+    #[test]
+    fn the_observation_format_is_the_models_unless_asked() {
+        use sts2_alphadefect::model::ObsFormat;
+        assert_eq!(parse("--dread").obs_format, None);
+        for ver in [27, 28] {
+            let p = parse(&format!("--obs-format {ver} --character ironclad --tactical-calc 2"));
+            assert_eq!(p.obs_format, Some(ver));
+            assert!(p.tactical_calc == Some(2) && p.character == CharacterId::Ironclad);
+        }
+        // What `main` asks of the models: a manifest's format is held to.
+        let stated = ObsFormat::stated(28).unwrap();
+        assert_eq!(stated.asked(28), Ok(stated));
+        assert_eq!(
+            stated.asked(27),
+            Err("observation format 27 for a model of format 28".into())
+        );
+        let unstated = ObsFormat::default();
+        assert_eq!((unstated.ver, unstated.stated), (27, false));
+        assert_eq!(unstated.asked(28).map(|f| f.ver), Ok(28));
+    }
+
+    /// With format 28 on the run's latches every frame is of format 28, in a
+    /// fight and out of one, its fights have combat-stat record 3, and so do
+    /// those of the next run and of the search worlds; format 27 has neither.
+    #[test]
+    fn format_28_runs_and_their_ad_worlds_carry_it() {
+        use fool_alphadefect_adapter::obs::{Frame, Tok, TOK_FEATS, TOK_INTS};
+        use sts2_alphadefect::ad_search::Worlds as _;
+        let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_115_0);
+        sts2_core::event_log::arm_new_combats(true);
+        let cfg = RunConfig {
+            seed: "FORMATRUNS".into(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let record_3 = |f: &Frame| {
+            f.ti.chunks(TOK_INTS)
+                .zip(f.tf.chunks(TOK_FEATS))
+                .any(|(t, x)| t[0] == Tok::CombatStat as i32 && x[0] == 3.0)
+        };
+        let cases = [CharacterId::Fool, CharacterId::Silent, CharacterId::Ironclad];
+        for (who, format) in cases.into_iter().flat_map(|c| [27, 28].map(|f| (c, f))) {
+            let mut carry = ObsState::default();
+            carry.set_format(format);
+            for _run in 0..2 {
+                let (mut host, mut rm) =
+                    Host::new_run_as(carry.clone(), &cfg, GameMode::Standard, who).expect("a run");
+                let mut stepped = false;
+                let mut out_of_fight = 0;
+                for _ in 0..200 {
+                    let f = host.observe(&mut rm, stepped).expect("a frame").frame;
+                    assert_eq!(f.header[0], format, "{who:?}");
+                    if rm.phase() == Phase::Combat {
+                        assert_eq!(record_3(&f), format == 28, "{who:?} {format}");
+                        break;
+                    }
+                    out_of_fight += 1;
+                    host.step(&mut rm, 0).expect("a step");
+                    stepped = true;
+                }
+                assert!(out_of_fight > 0 && rm.phase() == Phase::Combat);
+                let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+                let w = ws.start(1, 0).expect("a world");
+                let f = ws.frame(&w);
+                assert_eq!(f.header[0], format, "a world's {who:?}");
+                assert_eq!(record_3(f), format == 28, "a world's {who:?} {format}");
+                carry = host.obs_state().clone();
+            }
         }
     }
 

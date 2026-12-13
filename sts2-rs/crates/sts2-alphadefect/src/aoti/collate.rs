@@ -12,8 +12,7 @@
 //! class's size (`mult`). The others get no logit (negative infinity).
 
 use fool_alphadefect_adapter::obs::{
-    tac, Frame, Kind, Tok, Zone, CAND_FEATS, CAND_INTS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS,
-    TOK_INTS,
+    tac, Frame, Kind, Tok, Zone, CAND_FEATS, CAND_INTS, HEADER_INTS, TOK_FEATS, TOK_INTS,
 };
 
 use super::domain_calc::{Calc, Obs, CAND_DC, GLOB_DC};
@@ -32,6 +31,8 @@ pub struct Contract {
     pub domain_calc: bool,
     /// The adapter's tactical block: every frame must carry it.
     pub tactical_calc: bool,
+    /// The observation format (header 0) every frame must be of, 27 or 28.
+    pub obs_format: i32,
 }
 
 /// Where a record goes in the encoder.
@@ -194,10 +195,10 @@ impl Encoded {
     /// asks for one (a zero block would be a different input, silently).
     pub fn encode(&mut self, f: &Frame, contract: &Contract) -> Result<(), String> {
         let o = Obs::of(f)?;
-        if o.header[0] != FORMAT_VERSION {
+        if o.header[0] != contract.obs_format {
             return Err(format!(
-                "a frame of format {}, want {FORMAT_VERSION}",
-                o.header[0]
+                "a frame of format {}, want {}",
+                o.header[0], contract.obs_format
             ));
         }
         self.cands = o.cand_ints.len();

@@ -23,7 +23,7 @@ use fool_alphadefect_adapter::obs::Frame;
 use super::bucket::{split, Data, Manifest, Packer};
 use super::collate::{Contract, Encoded};
 use super::ffi::{Lib, Package, Shape};
-use crate::model::{Output, Tactical};
+use crate::model::{ObsFormat, Output, Tactical};
 
 /// The longest a call waits for the other workers' calls once the model is
 /// free.
@@ -243,7 +243,6 @@ impl State {
 struct Shared {
     /// As the command line names it.
     spec: String,
-    contract: Contract,
     tactical: Tactical,
     max_frames: usize,
     state: Mutex<State>,
@@ -274,6 +273,10 @@ fn parse_spec(spec: &str) -> (&Path, Option<i32>) {
 #[derive(Debug)]
 pub struct Aoti {
     shared: Arc<Shared>,
+    /// What this worker's frames are checked and encoded against: the
+    /// manifest's, with the format a caller gave an export that names none.
+    contract: Contract,
+    obs_format: ObsFormat,
     /// Encoded frames to write over.
     spare: Mutex<Vec<Vec<Encoded>>>,
 }
@@ -290,9 +293,10 @@ impl Aoti {
     pub fn open(spec: &str, workers: usize) -> Result<Vec<Self>, String> {
         let (dir, device) = parse_spec(spec);
         let engine = Engine::open(dir, device).map_err(|e| format!("aoti: {e}"))?;
+        let contract = engine.manifest.contract;
+        let obs_format = engine.manifest.obs_format;
         let shared = Arc::new(Shared {
             spec: spec.into(),
-            contract: engine.manifest.contract,
             tactical: engine.manifest.tactical,
             max_frames: engine.manifest.max_frames(),
             state: Mutex::new(State {
@@ -312,6 +316,8 @@ impl Aoti {
         Ok((0..workers)
             .map(|_| Self {
                 shared: Arc::clone(&shared),
+                contract,
+                obs_format,
                 spare: Mutex::new(Vec::new()),
             })
             .collect())
@@ -328,6 +334,20 @@ impl Aoti {
     #[must_use]
     pub fn tactical(&self) -> Tactical {
         self.shared.tactical
+    }
+
+    /// The observation format of the frames the model takes: the manifest's,
+    /// or 27 when it names none.
+    #[must_use]
+    pub fn obs_format(&self) -> ObsFormat {
+        self.obs_format
+    }
+
+    /// Take frames of `format` from this worker (`Model::ask_obs_format`, which
+    /// holds `format` to what the manifest states).
+    pub(crate) fn set_obs_format(&mut self, format: ObsFormat) {
+        self.obs_format = format;
+        self.contract.obs_format = format.ver;
     }
 
     /// The library calls so far, over all the workers, and the frames they
@@ -351,7 +371,7 @@ impl Aoti {
         let mut frames = lock(&self.spare).pop().unwrap_or_default();
         frames.resize_with(fs.len(), Encoded::default);
         for (e, f) in frames.iter_mut().zip(fs) {
-            e.encode(f, &self.shared.contract)?;
+            e.encode(f, &self.contract)?;
         }
         let (frames, out) = self.shared.exchange(frames)?;
         lock(&self.spare).push(frames);

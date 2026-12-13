@@ -383,13 +383,13 @@ impl RunTrack {
 }
 
 impl RunTrack {
-    /// The frames of this run's hosts carry the tactical block when `model`
-    /// reads it (the latches keep the switch over restarts, and every copy of
-    /// the host takes it).
+    /// The frames of this run's hosts are of `model`'s observation format, and
+    /// carry the tactical block when it reads it (the latches keep both over
+    /// restarts, and every copy of the host takes them).
     fn arm(&mut self, model: &Model) {
-        self.host
-            .obs_state_mut()
-            .set_tactical(model.tactical().ver);
+        let obs = self.host.obs_state_mut();
+        obs.set_format(model.obs_format().ver);
+        obs.set_tactical(model.tactical().ver);
     }
 
     /// Keep the fight a `combat_action` just read (its host and latches as
@@ -3842,6 +3842,23 @@ mod dread_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The advised run's host writes the model's observation format, over a
+    /// restart too: 27 unless the model is of another.
+    #[test]
+    fn the_advisors_host_writes_the_models_format() {
+        use crate::model::signature_onnx::{write, Graph};
+        let file = write(Graph::DcTc);
+        let mut model = Model::load(file.path()).expect("the model");
+        let mut t = RunTrack::default();
+        for format in [27, 28] {
+            model.ask_obs_format(format).expect("an unstated format");
+            t.arm(&model);
+            assert_eq!(t.host.obs_state().format(), format);
+            t.restart(None);
+            assert_eq!(t.host.obs_state().format(), format);
+        }
+    }
 
     #[test]
     fn the_model_names_follow_one_version() {

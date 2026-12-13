@@ -18,6 +18,7 @@ const ALL: Contract = Contract {
     xmem: true,
     domain_calc: true,
     tactical_calc: true,
+    obs_format: 27,
 };
 const TOLERANCE: f64 = 1e-5;
 
@@ -281,17 +282,18 @@ fn the_manifest_names_the_tactical_version() {
     }
 }
 
+/// A frame of its own (`Frame` is not `Clone`).
+fn copy(f: &Frame) -> Frame {
+    let mut b = Vec::new();
+    frames::write(&mut b, f);
+    frames::read(&b).unwrap().remove(0)
+}
+
 #[test]
 fn refusals() {
     let x = Fixture::load();
     let mut e = Encoded::default();
-    let mut f = frames::read(&{
-        let mut b = Vec::new();
-        frames::write(&mut b, &x.frames[0]);
-        b
-    })
-    .unwrap()
-    .remove(0);
+    let mut f = copy(&x.frames[0]);
     e.encode(&f, &ALL).unwrap();
     let block = std::mem::take(&mut f.xg);
     assert!(e.encode(&f, &ALL).unwrap_err().contains("tactical block"));
@@ -351,5 +353,78 @@ fn refusals() {
     bad(
         &|m| m["buckets"][0]["output_shapes"]["logits"][1] = 7.into(),
         "logits",
+    );
+}
+
+/// A frame is taken by the contract of its own format, 27 or 28 (their widths
+/// are the same), and by no other.
+#[test]
+fn a_frame_must_be_of_the_contracts_format() {
+    let x = Fixture::load();
+    let mut e = Encoded::default();
+    let mut f = copy(&x.frames[0]);
+    for format in [27, 28] {
+        let contract = Contract {
+            obs_format: format,
+            ..ALL
+        };
+        for header in [22, 27, 28, 29] {
+            f.header[0] = header;
+            let got = e.encode(&f, &contract);
+            if header == format {
+                got.unwrap();
+            } else {
+                assert_eq!(
+                    got.unwrap_err(),
+                    format!("a frame of format {header}, want {format}")
+                );
+            }
+        }
+    }
+}
+
+/// `obs_format` is read at the top or in the contract; a manifest without it
+/// is of format 27, and no other than 27 or 28 is served.
+#[test]
+fn the_manifest_names_the_observation_format() {
+    let x = Fixture::load();
+    let good = &x.head["manifest"];
+    let of = |edit: &dyn Fn(&mut Value)| {
+        let mut m = good.clone();
+        edit(&mut m);
+        let m = Manifest::parse(&m).expect("a manifest");
+        assert_eq!(m.contract.obs_format, m.obs_format.ver);
+        (m.obs_format.ver, m.obs_format.stated)
+    };
+    assert_eq!(of(&|_| ()), (27, false));
+    assert_eq!(of(&|m| m["obs_format"] = Value::Null), (27, false));
+    for ver in [27, 28] {
+        assert_eq!(of(&|m| m["obs_format"] = ver.into()), (ver, true));
+        assert_eq!(of(&|m| m["contract"]["obs_format"] = ver.into()), (ver, true));
+        let both = |m: &mut Value| {
+            m["obs_format"] = ver.into();
+            m["contract"]["obs_format"] = ver.into();
+        };
+        assert_eq!(of(&both), (ver, true));
+    }
+    let bad = |edit: &dyn Fn(&mut Value), why: &str| {
+        let mut m = good.clone();
+        edit(&mut m);
+        let e = Manifest::parse(&m).expect_err(why);
+        assert!(e.contains(why), "{e:?}, want {why:?}");
+    };
+    for ver in [0, 22, 26, 29, -28] {
+        let why = format!("obs_format: observation format {ver}");
+        bad(&|m| m["obs_format"] = ver.into(), &why);
+        bad(&|m| m["contract"]["obs_format"] = ver.into(), &why);
+    }
+    bad(&|m| m["obs_format"] = "28".into(), "obs_format=\"28\"");
+    bad(&|m| m["obs_format"] = 28.5.into(), "obs_format=28.5");
+    bad(
+        &|m| {
+            m["obs_format"] = 28.into();
+            m["contract"]["obs_format"] = 27.into();
+        },
+        "disagrees",
     );
 }

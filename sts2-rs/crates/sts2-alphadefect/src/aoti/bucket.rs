@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::collate::{Contract, Encoded, Ref, POOLS};
 use super::domain_calc::{CAND_DC, GLOB_DC};
-use crate::model::Tactical;
+use crate::model::{ObsFormat, Tactical};
 
 /// The element types of the C interface, with its codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +121,9 @@ pub struct Manifest {
     /// The tactical block the checkpoint reads (`contract.tactical_calc`), in
     /// which version.
     pub tactical: Tactical,
+    /// The observation format of the checkpoint (`obs_format`), 27 when the
+    /// manifest does not say.
+    pub obs_format: ObsFormat,
     /// Smallest first: by frames, then the widths.
     pub buckets: Vec<Bucket>,
 }
@@ -160,6 +163,7 @@ impl Manifest {
                 .unwrap_or_else(|| c[k].as_i64().is_some_and(|v| v != 0))
         };
         let tactical = parse_tactical(doc)?;
+        let obs_format = parse_obs_format(doc)?;
         if on("attend") {
             return Err("contract: attend=true is not supported".into());
         }
@@ -175,6 +179,7 @@ impl Manifest {
             xmem: on("xmem"),
             domain_calc: on("domain_calc"),
             tactical_calc: tactical.ver != 0,
+            obs_format: obs_format.ver,
         };
         let list = |v: &Value, k: &str| -> Result<Vec<Value>, String> {
             match v[k].as_array() {
@@ -213,6 +218,7 @@ impl Manifest {
             precision: doc["precision"].as_str().unwrap_or("?").to_string(),
             contract,
             tactical,
+            obs_format,
             buckets,
         })
     }
@@ -257,6 +263,28 @@ fn parse_tactical(doc: &Value) -> Result<Tactical, String> {
         }
     }
     Ok(ver.unwrap_or_else(|| Tactical::unstated(switch == Some(true))))
+}
+
+/// The observation format of the manifest in `doc`: `obs_format`, at the top
+/// or in `contract` (both, if present, must agree).
+fn parse_obs_format(doc: &Value) -> Result<ObsFormat, String> {
+    let mut format = None;
+    for (at, of) in [("", doc), ("contract: ", &doc["contract"])] {
+        let v = &of["obs_format"];
+        if v.is_null() {
+            continue;
+        }
+        let here = v
+            .as_i64()
+            .ok_or_else(|| format!("{at}obs_format={v}"))
+            .and_then(|v| ObsFormat::stated(v).map_err(|e| format!("{at}obs_format: {e}")))?;
+        if *format.get_or_insert(here) != here {
+            return Err(format!(
+                "{at}obs_format={v} disagrees with the manifest's other obs_format"
+            ));
+        }
+    }
+    Ok(format.unwrap_or_default())
 }
 
 fn parse_bucket(b: &Value, inputs: &[Value], outputs: &[Value]) -> Result<Bucket, String> {
