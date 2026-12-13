@@ -60,6 +60,7 @@ pub(crate) fn on_after_damage_received_emotion_chip(
     if damage <= 0 {
         return EffectResult::NotImplemented;
     }
+    state.obs_shadow.emotion_chip_lit = true;
     arm_this_turn(state);
     EffectResult::Resolved
 }
@@ -106,6 +107,7 @@ pub(crate) fn on_after_side_turn_start_emotion_chip(
     if !player_owns_relic(state, crate::RelicKind::EmotionChip) {
         return EffectResult::NotImplemented;
     }
+    state.obs_shadow.emotion_chip_lit = false;
     let triggered = {
         let r = state
             .relics

@@ -117,6 +117,13 @@ pub struct CombatObsShadow {
     /// `AfterCombatEnd` in C#, so the final screen still shows them used,
     /// while the engine re-arms their counters.
     pub used_at_death: u8,
+    /// Emotion Chip shows as Active: a hit cost the player HP since the chip's
+    /// last turn start (C# `EmotionChip.Status`, which a lost fight keeps). The
+    /// relic's counter also counts hits that cost nothing.
+    pub emotion_chip_lit: bool,
+    /// Feral's free attacks of the turn before: C# clears the count in
+    /// `AfterSideTurnStart`, so a choice at the turn's start still shows it.
+    pub feral_last_turn: u16,
 }
 
 /// [`CombatObsShadow::used_at_death`]: Mini Regent.
@@ -136,6 +143,8 @@ impl Default for CombatObsShadow {
             stars_lost_this_turn: 0,
             summoned: 0,
             used_at_death: 0,
+            emotion_chip_lit: false,
+            feral_last_turn: 0,
         }
     }
 }

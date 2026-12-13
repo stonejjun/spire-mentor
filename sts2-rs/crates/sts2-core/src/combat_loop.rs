@@ -773,6 +773,7 @@ fn reset_seat_for_turn(state: &mut CombatState) {
     // use `reset_per_turn` so the combat-wide
     // `unblocked_damage_received_this_combat` counter (consumed by
     // TearAsunder's `CalculatedHits`) survives the turn boundary.
+    state.obs_shadow.feral_last_turn = state.combat_log.zero_cost_attacks_played_this_turn;
     state.combat_log.reset_per_turn();
     // Bead `sts2-rs-zlx.3`: reset the per-turn Shiv counter for
     // PhantomBlades. Mirrors the Python `_shiv_played_this_turn = False`
