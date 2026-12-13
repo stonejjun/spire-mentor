@@ -1,4 +1,4 @@
-//! Whole-run evaluation: A10 runs of the Fool (or the Silent or the Regent, `--character`)
+//! Whole-run evaluation: A10 runs of the Fool (or another character, `--character`)
 //! on the Rust engine, with the AlphaDefect model (v32260) answering every
 //! decision greedily, or Spire Mentor's combat search answering the fights of
 //! some rooms.
@@ -29,9 +29,9 @@
 //! v0.114.0, which `--game-version v0.114.0` reproduces; a record of a later
 //! build carries `game_version`.
 //!
-//! `--character fool|silent|regent` (any case; the default is the Fool): whose
+//! `--character fool|silent|regent|necrobinder` (any case; the default is the Fool): whose
 //! runs are played. A record of another character than the Fool carries
-//! `character`. The frames are format 27 for all three, so any model of that
+//! `character`. The frames are format 27 for all four, so any model of that
 //! format reads them; a Fool model plays the others badly but soundly. The rules and
 //! the searches walk copies of the run and play the same character.
 //!
@@ -264,7 +264,7 @@ struct Args {
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
-    /// `--character fool|silent|regent`: whose runs are played.
+    /// `--character fool|silent|regent|necrobinder`: whose runs are played.
     character: CharacterId,
     /// `--telemetry`: the record's `telemetry` object.
     telemetry: bool,
@@ -296,7 +296,7 @@ fn usage() -> ! {
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-f48-worlds 0] [--ad-f48-z 3.0] [--ad-f48-mode paired-t|union] [--ad-f48-skip-z 0] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--character fool|silent|regent] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
+         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--character fool|silent|regent|necrobinder] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -689,6 +689,7 @@ fn character_key(c: CharacterId) -> &'static str {
     match c {
         CharacterId::Silent => "SILENT",
         CharacterId::Regent => "REGENT",
+        CharacterId::Necrobinder => "NECROBINDER",
         _ => "FOOL",
     }
 }
@@ -2205,13 +2206,15 @@ mod tests {
             ("Silent", CharacterId::Silent),
             ("regent", CharacterId::Regent),
             ("REGENT", CharacterId::Regent),
+            ("necrobinder", CharacterId::Necrobinder),
+            ("NecroBinder", CharacterId::Necrobinder),
         ] {
             let p = parse(&format!("--character {name} --dread --telemetry"));
             assert_eq!(p.character, want, "{name}");
             assert!(p.telemetry && p.game_mode == GameMode::Dread);
             assert!(character_key(p.character).eq_ignore_ascii_case(name));
         }
-        for name in ["ironclad", "defect", "necrobinder", ""] {
+        for name in ["ironclad", "defect", "osty", ""] {
             assert!(character(name).is_none(), "{name}");
         }
     }
@@ -2271,7 +2274,7 @@ mod tests {
         let whole = |f: &fool_alphadefect_adapter::obs::Frame| {
             f.xg.len() == tac::GLOB && f.xc.len() == f.num_cands() * tac::CAND
         };
-        let cases = [CharacterId::Fool, CharacterId::Silent, CharacterId::Regent];
+        let cases = [CharacterId::Fool, CharacterId::Silent, CharacterId::Regent, CharacterId::Necrobinder];
         for (who, on) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let mut carry = ObsState::default();
             carry.set_tactical(on);

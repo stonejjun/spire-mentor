@@ -506,6 +506,10 @@ fn candidate(
             put("cards", e["options"].clone());
             put("upgraded", e["upgraded"].clone());
         }
+        RunChoice::RewardRemoval => {
+            put("kind", json!("reward_removal"));
+            put("label", json!("Remove a card"));
+        }
         RunChoice::RewardLeave => {
             put("kind", json!("leave"));
             put("label", json!("Leave / proceed (skip remaining rewards)"));
