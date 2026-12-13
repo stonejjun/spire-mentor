@@ -10524,6 +10524,14 @@ fn play_card_resolved(state: &mut CombatState, hand_index: u8, target: Option<u8
             // The body's attack commands have finished by the time it asks
             // (C# `AfterAttack` fired): Skittish's block shows at the pick.
             crate::hooks::grant_latched_skittish(state);
+            // So is the Vigor the attack spent (Headbutt under Akabeko). The Ironclad only: the
+            // recorded games of the other characters show it until the card ends. A second
+            // Gigantification would be spent again at the card's end, so it keeps that order.
+            if state.player.character == Some(crate::potions::CharacterId::Ironclad)
+                && state.player_power_amount(crate::PowerKind::Gigantification) <= 1
+            {
+                hooks::end_player_attack_command(state, card_uid);
+            }
             state.pending_play = Some(crate::PendingPlay { finish: fin });
             return StepResult::PendingChoice;
         }

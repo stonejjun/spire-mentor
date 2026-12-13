@@ -31,6 +31,10 @@ pub struct RunObsShadow {
     /// the relic counter at combat end. Folded in from
     /// [`CombatObsShadow::permafrost_used`] when the combat is left.
     pub permafrost_used: bool,
+    /// Demon Tongue's `_triggeredThisTurn` as the last combat left it: like the
+    /// baton it has no `AfterCombatEnd`, so it shows until the next combat's
+    /// turn start.
+    pub demon_tongue_used: bool,
 }
 
 impl Default for RunObsShadow {
@@ -39,6 +43,7 @@ impl Default for RunObsShadow {
             last_combat_turn: TurnStamp::new(1),
             baton_triggered: false,
             permafrost_used: false,
+            demon_tongue_used: false,
         }
     }
 }
@@ -78,6 +83,10 @@ impl RunObsShadow {
             self.baton_triggered = r.counter & bit as i32 != 0;
         }
         self.permafrost_used = c.obs_shadow.permafrost_used;
+        self.demon_tongue_used = c
+            .relics
+            .iter()
+            .any(|r| r.kind == RelicKind::DemonTongue && r.counter == 1);
     }
 }
 

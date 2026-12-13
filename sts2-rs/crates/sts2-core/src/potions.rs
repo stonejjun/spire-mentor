@@ -50,7 +50,7 @@ impl CharacterId {
     /// other characters keep the older handling their pinned games have.
     #[must_use]
     pub const fn exact_rules(self) -> bool {
-        matches!(self, Self::Regent | Self::Necrobinder | Self::Defect)
+        matches!(self, Self::Regent | Self::Necrobinder | Self::Defect | Self::Ironclad)
     }
 }
 

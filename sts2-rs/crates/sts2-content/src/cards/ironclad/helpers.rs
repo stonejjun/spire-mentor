@@ -195,6 +195,15 @@ pub(crate) fn enemy_vulnerable(state: &CombatState, target: CreatureUid) -> i32 
         .unwrap_or(0)
 }
 
+/// C# `AttackCommand.Execute` ends with `Hook.AfterAttack`, where a Skittish foe takes its block,
+/// before the card goes on to exhaust another one (Charon's Ashes then hits that block). The
+/// Ironclad only: the recorded games of the other characters keep the grant at the card's end.
+pub(crate) fn end_attack_before_exhaust(state: &mut CombatState) {
+    if state.player.character == Some(sts2_core::potions::CharacterId::Ironclad) {
+        sts2_core::hooks::grant_latched_skittish(state);
+    }
+}
+
 /// Exhaust the first hand card (`uid`), firing `after_card_exhausted` on both
 /// the power-arena and relic buses (powers first, then relics) so exhaust
 /// synergies (Dark Embrace, Feel No Pain, …) tick. Mirrors the inline

@@ -39,6 +39,7 @@ pub(crate) fn play_thrash(state: &mut CombatState, target: Option<CreatureUid>) 
     for _ in 0..sts2_core::card_effects::resolving_card_attack_hits(state, 2) {
         let _ = card_effects::deal_damage_player_to_enemy_frac(state, t, base_num, rem_den);
     }
+    end_attack_before_exhaust(state);
     // Exhaust a random Attack from hand (C# `Rng.CombatCardSelection.NextItem`
     // over hand Attacks; the engine drains the single deterministic stream).
     let attack_uids: Vec<sts2_core::CardUid> = state

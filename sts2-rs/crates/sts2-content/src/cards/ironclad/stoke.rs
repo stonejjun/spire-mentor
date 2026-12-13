@@ -65,14 +65,22 @@ pub(crate) fn generate_stoke_cards(state: &mut CombatState, count: u8, upgraded:
     for uid in uids {
         if upgrade_all {
             let idx = uid.0.get() as usize - 1;
-            state.cards[idx].upgraded = true;
-            crate::cards::spec_index::apply_spec_upgrade(&mut state.cards[idx]);
-            // `apply_spec_upgrade` writes the v0.107.1 upgraded values over
-            // the build-normalized base; move them onto this build's upgraded
-            // values (v0.111.0 Taunt+ blocks 7, not 8: Taunt.cs:20,41).
-            // No-op in the default build.
-            let version = state.game_version;
-            state.cards[idx].normalize_for_version(version);
+            if character == CharacterId::Ironclad {
+                // The build's own delta on the build's base: the two steps below miss a card whose
+                // base moved and whose v0.107.1 delta lands between the builds (v0.115.0 Expect a
+                // Fight+ blocks 20, not 15).
+                let version = state.game_version;
+                let _ = state.cards[idx].upgrade_for(version);
+            } else {
+                state.cards[idx].upgraded = true;
+                crate::cards::spec_index::apply_spec_upgrade(&mut state.cards[idx]);
+                // `apply_spec_upgrade` writes the v0.107.1 upgraded values over
+                // the build-normalized base; move them onto this build's upgraded
+                // values (v0.111.0 Taunt+ blocks 7, not 8: Taunt.cs:20,41).
+                // No-op in the default build.
+                let version = state.game_version;
+                state.cards[idx].normalize_for_version(version);
+            }
         }
         let pile = if sts2_core::cards::try_add_to_hand(&mut state.player, uid) {
             PileKind::Hand
