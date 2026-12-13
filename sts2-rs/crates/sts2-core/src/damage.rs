@@ -1476,10 +1476,19 @@ pub(crate) fn hit_tail_hooks(state: &mut CombatState, tail: &HitTail) {
     // seed 782). Pass the same `blocked + hp_loss` the returned
     // `DamageResult.total_damage` carries; ReaperForm is its only consumer
     // (bead `sts2-rs-4wppb`).
+    // Envenom / Concoct ask for a REALIZED loss too: a hit an exhausted Hardened
+    // Shell (or Buffer) absorbs whole puts no Poison on the target (lockstep
+    // Silent 2235 v0.114.0). Gated to the Silent: the Fool, who can be dealt an
+    // Envenom, keeps its frozen trajectories.
+    let poisoning = if state.player.character == Some(crate::potions::CharacterId::Silent) {
+        hp_loss
+    } else {
+        unblocked
+    };
     hooks::dispatch_after_damage_given_enemy_target(
         state,
         &ctx,
-        unblocked,
+        poisoning,
         blocked.saturating_add(hp_loss),
         was_fully_blocked,
     );

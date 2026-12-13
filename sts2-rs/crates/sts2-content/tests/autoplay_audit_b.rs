@@ -523,6 +523,29 @@ fn envenom_and_reaper_form_fire_in_the_order_they_were_gained() {
     }
 }
 
+/// `EnvenomPower.AfterDamageGiven` asks for `result.UnblockedDamage > 0`, the HP
+/// the hit really took: one a used-up Hardened Shell absorbs whole puts no Poison
+/// on the target (lockstep Silent 2235 v0.114.0). Only the Silent's game follows
+/// that: the Fool's trajectories are frozen on the hit before the shell.
+#[test]
+fn envenom_needs_a_hit_that_gets_past_the_hardened_shell() {
+    use sts2_core::PowerKind::{Envenom, HardenedShell, Poison};
+    for (character, want) in [(CharacterId::Silent, 1), (CharacterId::Fool, 2)] {
+        let mut state = fresh(GameVersion::V0_114_0, character, 100);
+        let player = state.player.creature_uid.expect("player");
+        let foe = state.enemy_uids[0];
+        sts2_core::card_effects::apply_power_to_creature(&mut state, player, Envenom, 1);
+        sts2_core::card_effects::apply_power_to_creature(&mut state, foe, HardenedShell, 4);
+        // The first Strike takes the shell's 4, the second one nothing.
+        for poison in [1, want] {
+            let strike = push_hand(&mut state, CardId::StrikeSilent, false);
+            let _ = sts2_core::combat_loop::play_card(&mut state, strike, Some(0));
+            assert_eq!(state.creatures[0].current_hp, 96, "{character:?}");
+            assert_eq!(enemy_power(&state, 0, Poison), poison, "{character:?}");
+        }
+    }
+}
+
 // ── Poison ticks have no dealer ──────────────────────────────────────────
 
 /// `PoisonPower.Trigger` damages its owner with `dealer: null`
