@@ -120,6 +120,15 @@
 //! system's). No server and no Python. The device is the manifest's kind, GPU
 //! 0 by default. A failed call ends the process (no fallback).
 //!
+//! `--tactical-calc 1|2`: the version of the tactical extension block the
+//! model was trained on, for one that takes the block and does not say. A
+//! compiled checkpoint's manifest and a server's hello name version 2, and then
+//! the frames follow them without the flag (naming another version is an
+//! error); an ONNX export, or a server from before version 2, reads as version
+//! 1. Version 2 tells a Dread boss fight from a Standard one
+//! (`fool_alphadefect_adapter::obs::tac`). The record's `tactical_calc` is the
+//! version played.
+//!
 //! `--fight-net FILE` (별칭 `--net`)은 지정한 방에서 `boss2_eval`의 정책 C처럼
 //! 규칙 적용 후 세그먼트 탐색을 실행한다. 선택된 수순은 합법인 동안 따르고,
 //! 탐색이 변경을 제안하지 않으면 규칙 또는 greedy 결정을 유지한다.
@@ -214,6 +223,8 @@ struct Args {
     rooms: Rooms,
     model: PathBuf,
     infer: String,
+    /// `--tactical-calc`: the block's version, for a model that does not say.
+    tactical_calc: Option<u32>,
     out: Option<PathBuf>,
     sims: u32,
     boss_sims: u32,
@@ -289,7 +300,7 @@ impl Args {
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--tactical-calc 1|2] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
@@ -318,6 +329,7 @@ fn parse_from(v: Vec<String>) -> Args {
         rooms: Rooms::BossElite,
         model: PathBuf::from("fool_v32260.onnx"),
         infer: "tract".into(),
+        tactical_calc: None,
         out: None,
         // The live advisor's budgets (`serve::Settings`, SimAdvisor's flags).
         sims: 4000,
@@ -414,6 +426,13 @@ fn parse_from(v: Vec<String>) -> Args {
             }
             "--model" => a.model = PathBuf::from(next()),
             "--infer" => a.infer = next(),
+            "--tactical-calc" => {
+                a.tactical_calc = match next().as_str() {
+                    "1" => Some(1),
+                    "2" => Some(2),
+                    _ => usage(),
+                }
+            }
             "--out" => a.out = Some(PathBuf::from(next())),
             "--sims" => a.sims = next().parse().unwrap_or_else(|_| usage()),
             "--boss-sims" => a.boss_sims = next().parse().unwrap_or_else(|_| usage()),
@@ -1947,7 +1966,7 @@ fn main() {
         })
     });
     // One model, or one per run played at a time.
-    let models = if args.concurrent > 1 {
+    let mut models = if args.concurrent > 1 {
         Model::open_shared(&args.infer, args.concurrent)
     } else {
         Model::open(&args.infer, &args.model).map(|m| vec![m])
@@ -1956,6 +1975,23 @@ fn main() {
         eprintln!("run_eval: model: {e}");
         std::process::exit(2)
     });
+    if let Some(ver) = args.tactical_calc {
+        for m in &mut models {
+            m.ask_tactical(ver).unwrap_or_else(|e| {
+                eprintln!("run_eval: --tactical-calc {ver}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
+    let tactical = models[0].tactical();
+    if tactical.ver != 0 {
+        let from = match (tactical.stated, args.tactical_calc) {
+            (true, _) => "the model's",
+            (false, Some(_)) => "--tactical-calc; the model does not say",
+            (false, None) => "assumed; the model does not say",
+        };
+        eprintln!("run_eval: tactical block version {} ({from})", tactical.ver);
+    }
     // A restarted shard resumes: the seeds its output already holds are done.
     let done: std::collections::BTreeSet<String> = args
         .out
@@ -2010,7 +2046,7 @@ fn main() {
 /// it, encodes it.
 fn first_latches(model: &Model) -> ObsState {
     let mut carry = ObsState::default();
-    carry.set_tactical(model.tactical_calc());
+    carry.set_tactical(model.tactical().ver);
     carry
 }
 
@@ -2037,9 +2073,9 @@ fn run_record(
                    "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
     });
     rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
-    // The model read the tactical block (an `ADINFER2` server).
+    // The model read the tactical block, in this version.
     if model.tactical_calc() {
-        rec["tactical_calc"] = json!(1);
+        rec["tactical_calc"] = json!(model.tactical().ver);
     }
     // A build after the baselines' is recorded; v0.114.0 rows are unchanged.
     if args.game_version != GameVersion::V0_114_0 {
@@ -2192,6 +2228,16 @@ mod tests {
     }
 
     #[test]
+    fn the_tactical_version_is_the_models_unless_asked() {
+        assert_eq!(parse("--dread").tactical_calc, None);
+        for ver in [1, 2] {
+            let p = parse(&format!("--tactical-calc {ver} --dread --character silent"));
+            assert_eq!(p.tactical_calc, Some(ver));
+            assert!(p.game_mode == GameMode::Dread && p.character == CharacterId::Silent);
+        }
+    }
+
+    #[test]
     fn telemetry_is_off_unless_asked() {
         assert!(!parse("--ad --dread").telemetry);
         let p = parse("--telemetry --dread --ad");
@@ -2263,7 +2309,8 @@ mod tests {
 
     /// With the tactical switch on the run's latches, every observed frame
     /// carries the block, in a fight and out of one, and so do the frames of
-    /// the search worlds copied from the host. Every character.
+    /// the search worlds copied from the host, in the same version. Every
+    /// character.
     #[test]
     fn tactical_runs_and_their_ad_worlds_carry_the_block() {
         use sts2_alphadefect::ad_search::Worlds as _;
@@ -2288,11 +2335,13 @@ mod tests {
             CharacterId::Defect,
             CharacterId::Ironclad,
         ];
-        for (who, on) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let modes = [GameMode::Dread, GameMode::Standard];
+        let arms = modes.into_iter().flat_map(|m| [0, 1, 2].map(|v| (m, v)));
+        for (who, (mode, ver)) in cases.into_iter().flat_map(|c| arms.clone().map(move |a| (c, a))) {
+            let on = ver != 0;
             let mut carry = ObsState::default();
-            carry.set_tactical(on);
-            let (mut host, mut rm) =
-                Host::new_run_as(carry, &cfg, GameMode::Dread, who).expect("a run");
+            carry.set_tactical(ver);
+            let (mut host, mut rm) = Host::new_run_as(carry, &cfg, mode, who).expect("a run");
             assert_eq!(rm.run_state.character_id, who);
             let mut stepped = false;
             let mut out_of_fight = 0;
@@ -2311,7 +2360,15 @@ mod tests {
                 stepped = true;
             }
             assert!(out_of_fight > 0 && rm.phase() == Phase::Combat);
-            assert!(host.obs_state().tactical() == on);
+            assert_eq!(host.obs_state().tactical_ver(), ver);
+            // A fight whose dominion is gone, as a boss's: only version 2 tells
+            // it from a Standard one.
+            rm.combat.as_mut().expect("a fight").dominion = None;
+            let bare = host.observe(&mut rm, true).expect("a frame").frame;
+            let dom_id = if mode.is_dread() && ver == 2 { 13.0 } else { 0.0 };
+            if on {
+                assert_eq!(bare.xg[tac::g::DOM_ID], dom_id, "{who:?} {mode:?} {ver}");
+            }
             let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
             let mut w = ws.start(1, 0).expect("a world");
             for _ in 0..6 {
@@ -2320,7 +2377,12 @@ mod tests {
                 let f = ws.frame(&w);
                 if on {
                     assert!(whole(f), "a search frame without the block");
-                    assert!(f.xg.iter().any(|&x| x != 0.0));
+                    if f.header[sts2_alphadefect::ad_search::hdr::DONE] == 0 {
+                        // A card selection's block is the dominion alone.
+                        let turn = f.header[sts2_alphadefect::ad_search::hdr::DECISION] == 1;
+                        assert!(!turn || f.xg.iter().any(|&x| x != 0.0));
+                        assert_eq!(f.xg[tac::g::DOM_ID], dom_id, "a world's {who:?} {mode:?}");
+                    }
                 } else {
                     assert!(f.xg.is_empty() && f.xc.is_empty());
                 }

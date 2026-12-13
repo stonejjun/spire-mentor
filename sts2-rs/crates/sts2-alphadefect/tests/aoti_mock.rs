@@ -13,7 +13,7 @@ use fool_alphadefect_adapter::obs::{Frame, ObsState};
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::aoti::{frames, Aoti};
-use sts2_alphadefect::model::{Model, Output};
+use sts2_alphadefect::model::{Model, Output, Tactical};
 use sts2_core::{GameMode, GameVersion};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/aoti");
@@ -103,7 +103,7 @@ fn answers_do_not_depend_on_the_batch() {
     let spec = dir.to_str().unwrap();
     let frames = real_frames();
     let alone = Aoti::open(spec, 1).unwrap().remove(0);
-    assert!(alone.tactical_calc());
+    assert_eq!(alone.tactical(), Tactical::unstated(true));
     let want: Vec<Output> = frames
         .iter()
         .map(|f| alone.eval_many(&[f]).unwrap().remove(0))
@@ -226,7 +226,7 @@ fn games_are_the_same_four_at_a_time() {
             route_summary: true,
         };
         let mut latches = ObsState::default();
-        latches.set_tactical(model.tactical_calc());
+        latches.set_tactical(model.tactical().ver);
         let (mut host, mut rm) =
             Host::new_run_after_mode(latches, &cfg, GameMode::Standard).unwrap();
         let mut out = Vec::new();

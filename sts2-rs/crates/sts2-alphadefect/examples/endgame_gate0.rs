@@ -185,9 +185,9 @@ struct Read {
 
 trait Policy {
     fn read(&self, frames: &[&Frame]) -> Result<Vec<Read>, String>;
-    /// The frames carry the tactical block.
-    fn tactical(&self) -> bool {
-        false
+    /// The version of the tactical block the frames carry, 0 for none.
+    fn tactical_ver(&self) -> u32 {
+        0
     }
 }
 
@@ -204,8 +204,8 @@ impl Policy for Model {
             .collect())
     }
 
-    fn tactical(&self) -> bool {
-        self.tactical_calc()
+    fn tactical_ver(&self) -> u32 {
+        self.tactical().ver
     }
 }
 
@@ -408,14 +408,14 @@ enum Replayed {
 
 /// Replay `tape` as `run_eval` played it, keeping each turn's first decision of
 /// the fight under way, and restore the turn `turns_before` the death turn.
-fn replay(tape: &Tape, tactical: bool, turns_before: u16) -> Replayed {
+fn replay(tape: &Tape, tactical: u32, turns_before: u16) -> Replayed {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         replay_inner(tape, tactical, turns_before).unwrap_or_else(Replayed::Mismatch)
     }))
     .unwrap_or_else(|_| Replayed::Mismatch("engine panicked".into()))
 }
 
-fn replay_inner(tape: &Tape, tactical: bool, turns_before: u16) -> Result<Replayed, String> {
+fn replay_inner(tape: &Tape, tactical: u32, turns_before: u16) -> Result<Replayed, String> {
     let cfg = RunConfig {
         seed: tape.seed.clone(),
         ascension: 10,
@@ -1008,7 +1008,7 @@ fn process(input: &Result<Tape, Skip>, policy: &dyn Policy, args: &Args) -> Reco
     };
     // The table build is set per thread.
     let _scope = sts2_e2e::build::Scope::enter(tape.version);
-    let state = match replay(tape, policy.tactical(), args.turns_before) {
+    let state = match replay(tape, policy.tactical_ver(), args.turns_before) {
         Replayed::Fatal(s) => s,
         Replayed::OutsideFight => return Record::OutsideFight,
         Replayed::Mismatch(why) => {
@@ -1487,7 +1487,7 @@ mod tests {
         let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
         let line = record("GATE0SMOKE1").to_string();
         let tape = tape_of(&line, "t", 1, &args).expect("a losing run");
-        let Replayed::Fatal(state) = replay(&tape, false, 2) else {
+        let Replayed::Fatal(state) = replay(&tape, 0, 2) else {
             panic!("the passing run dies in a fight");
         };
         assert!(state.snap.turn >= 1 && state.snap.turn <= state.death_turn);
@@ -1524,10 +1524,10 @@ mod tests {
         // Another run's actions do not replay.
         let mut wrong = tape.clone();
         wrong.seed = "GATE0SMOKE2".into();
-        assert!(matches!(replay(&wrong, false, 2), Replayed::Mismatch(_)));
+        assert!(matches!(replay(&wrong, 0, 2), Replayed::Mismatch(_)));
         // A cut tape does not replay either.
         let mut cut = tape.clone();
         cut.actions.truncate(cut.actions.len() - 1);
-        assert!(matches!(replay(&cut, false, 2), Replayed::Mismatch(_)));
+        assert!(matches!(replay(&cut, 0, 2), Replayed::Mismatch(_)));
     }
 }

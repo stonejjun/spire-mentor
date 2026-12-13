@@ -23,7 +23,7 @@ use fool_alphadefect_adapter::obs::Frame;
 use super::bucket::{split, Data, Manifest, Packer};
 use super::collate::{Contract, Encoded};
 use super::ffi::{Lib, Package, Shape};
-use crate::model::Output;
+use crate::model::{Output, Tactical};
 
 /// The longest a call waits for the other workers' calls once the model is
 /// free.
@@ -244,6 +244,7 @@ struct Shared {
     /// As the command line names it.
     spec: String,
     contract: Contract,
+    tactical: Tactical,
     max_frames: usize,
     state: Mutex<State>,
     wake: Condvar,
@@ -292,6 +293,7 @@ impl Aoti {
         let shared = Arc::new(Shared {
             spec: spec.into(),
             contract: engine.manifest.contract,
+            tactical: engine.manifest.tactical,
             max_frames: engine.manifest.max_frames(),
             state: Mutex::new(State {
                 workers,
@@ -321,11 +323,11 @@ impl Aoti {
         &self.shared.spec
     }
 
-    /// The model takes the tactical extension block: every frame it is given
-    /// must carry it.
+    /// The tactical extension block the model takes, as its manifest says:
+    /// every frame it is given must carry it.
     #[must_use]
-    pub fn tactical_calc(&self) -> bool {
-        self.shared.contract.tactical_calc
+    pub fn tactical(&self) -> Tactical {
+        self.shared.tactical
     }
 
     /// The library calls so far, over all the workers, and the frames they

@@ -20,8 +20,9 @@ Wire format (little-endian; `src/remote.rs` is the other end):
   hello (server -> client, on connect): b"ADINFER1", u32 HEADER_INTS=34, u32 TOK_FEATS=22, u32 CAND_FEATS=14
   request:  u32 S, u32 C, i32[34] header, i32[S*5] tok_ints, f32[S*22] tok_feats, i32[C*5] cand_ints, f32[C*14] cand_feats
             (tok_priv is not sent: it is zero, as in the tract model)
-  A checkpoint with tactical_calc = 1 speaks ADINFER2 instead (sts2eval/adinfer.py):
-  hello:    b"ADINFER2", u32 34, 22, 14, TAC_GLOB=24, TAC_CAND=16
+  A checkpoint with tactical_calc speaks ADINFER2 instead (sts2eval/adinfer.py):
+  hello:    b"ADINFER2", u32 34, 22, 14, TAC_GLOB=24, TAC_CAND=16; then b"TACV", u32 ver if tactical_calc is not 1 (the
+            block's schema version, in the same send: a client that finds nothing after the hello takes version 1)
   request:  the ADINFER1 request, then f32[24] tac_glob, f32[C*16] tac_cand (the frame's tactical extension block)
   response: u32 C (0xFFFFFFFF = error, then u32 len + utf-8 message), f32 value, f32 aux[2], f32 logits[C], f32 fh[C*5]
 """
@@ -44,6 +45,7 @@ HEADER_INTS, TOK_INTS, TOK_FEATS, CAND_INTS, CAND_FEATS = 34, 5, 22, 5, 14
 TAC_GLOB, TAC_CAND = 24, 16
 HELLO = b"ADINFER1" + struct.pack("<III", HEADER_INTS, TOK_FEATS, CAND_FEATS)
 HELLO_TAC = b"ADINFER2" + struct.pack("<IIIII", HEADER_INTS, TOK_FEATS, CAND_FEATS, TAC_GLOB, TAC_CAND)
+HELLO_VER = b"TACV"
 # ModelConfig flags whose layers BatchFrameNet does not run: such a checkpoint would be served as another model.
 POLICY_ONLY = ("cand_attn", "unified_cand", "xmem_attn", "typed_stem", "shared_id_emb", "domain_calc", "tactical_calc")
 ERR = 0xFFFFFFFF
@@ -367,10 +369,16 @@ class Conn:
 
 
 def server_tactical_calc(net) -> int:
-    """1 when the net takes the tactical block: BatchPolicy's contract, read from the checkpoint
+    """The schema version of the tactical block the net takes, 0 for none: BatchPolicy's contract, read from the checkpoint
     (config.model.tactical_calc). Net refuses such checkpoints, so it is 0 there."""
     contract = getattr(getattr(net, "policy", None), "contract", None)
-    return int(bool(getattr(contract, "tactical_calc", 0)))
+    return int(getattr(contract, "tactical_calc", 0))
+
+
+def hello_bytes(tactical_calc: int) -> bytes:
+    if not tactical_calc:
+        return HELLO
+    return HELLO_TAC if tactical_calc == 1 else HELLO_TAC + HELLO_VER + struct.pack("<I", tactical_calc)
 
 
 def serve(a, net: Net) -> None:
@@ -379,7 +387,7 @@ def serve(a, net: Net) -> None:
     Up to --inflight batches are queued on the device at once, so the next batch is gathered while one runs."""
     path = a.socket
     tac = server_tactical_calc(net)
-    hello = HELLO_TAC if tac else HELLO
+    hello = hello_bytes(tac)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -408,7 +416,7 @@ def serve(a, net: Net) -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     print(f"infer_server: listening on {path} ({a.device}, {a.dtype}, max batch {a.max_batch}, deadline {a.deadline_ms} ms, "
-          f"{a.inflight} in flight, {hello[:8].decode()})", flush=True)
+          f"{a.inflight} in flight, {hello[:8].decode()}{f', tactical block version {tac}' if tac else ''})", flush=True)
 
     def drop(c: Conn):
         try:

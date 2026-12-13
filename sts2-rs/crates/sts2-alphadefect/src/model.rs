@@ -41,6 +41,71 @@ pub struct Model {
     trips: AtomicU64,
     /// Outputs of frames already evaluated ([`FrameCache`]).
     cache: std::sync::Mutex<FrameCache>,
+    tactical: Tactical,
+}
+
+/// The tactical extension block a model reads: a schema version of the
+/// adapter's (`tac::TAC_VERS`), or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tactical {
+    /// 0 for no block.
+    pub ver: u32,
+    /// The model named its version. One that only says that it reads the block
+    /// (an ONNX export, a server or a manifest from before version 2) is
+    /// version 1.
+    pub stated: bool,
+}
+
+impl Tactical {
+    /// A model that says whether it reads the block, not in which version.
+    #[must_use]
+    pub fn unstated(on: bool) -> Self {
+        Self {
+            ver: if on { tac::TAC_VER } else { 0 },
+            stated: false,
+        }
+    }
+
+    /// A model that names version `ver`.
+    ///
+    /// # Errors
+    ///
+    /// A version this build does not encode.
+    pub fn stated(ver: u32) -> Result<Self, String> {
+        if ver != 0 && !tac::TAC_VERS.contains(&ver) {
+            return Err(format!(
+                "tactical block version {ver}, this build has {:?}",
+                tac::TAC_VERS
+            ));
+        }
+        Ok(Self { ver, stated: true })
+    }
+
+    /// `ver` in place of the assumed version.
+    ///
+    /// # Errors
+    ///
+    /// A version this build does not encode, another than the model states, or
+    /// a block for a model that reads none (and the reverse).
+    pub fn asked(self, ver: u32) -> Result<Self, String> {
+        Self::stated(ver)?;
+        if (ver == 0) != (self.ver == 0) {
+            return Err(format!(
+                "tactical block version {ver} for a model that reads {}",
+                if self.ver == 0 { "none" } else { "one" }
+            ));
+        }
+        if self.stated && self.ver != ver {
+            return Err(format!(
+                "tactical block version {ver} for a model of version {}",
+                self.ver
+            ));
+        }
+        Ok(Self {
+            ver,
+            stated: self.stated,
+        })
+    }
 }
 
 /// Frames already evaluated and what the model said: a frame the model
@@ -384,8 +449,17 @@ impl Model {
     }
 
     fn with(backend: Backend) -> Self {
+        let tactical = match &backend {
+            Backend::Tract(_, sig) => Tactical::unstated(sig.tactical_calc),
+            // The same file when ONNX Runtime has fallen back to tract.
+            Backend::Ort(o) => Tactical::unstated(o.ort.sig.tactical_calc),
+            #[cfg(unix)]
+            Backend::Remote(r) => r.tactical(),
+            Backend::Aoti(a) => a.tactical(),
+        };
         Self {
             backend,
+            tactical,
             calls: AtomicU64::new(0),
             eval_ns: AtomicU64::new(0),
             trips: AtomicU64::new(0),
@@ -522,20 +596,31 @@ impl Model {
         }
     }
 
-    /// The backend takes the tactical extension block: the hosts that encode
-    /// its frames must have it on (`ObsState::set_tactical`). A remote
-    /// `ADINFER2` server, a compiled checkpoint with `tactical_calc` and an
-    /// ONNX export with the `glob_tc` / `cand_tc` inputs do.
+    /// The backend takes the tactical extension block ([`Self::tactical`]).
     #[must_use]
     pub fn tactical_calc(&self) -> bool {
-        match &self.backend {
-            Backend::Tract(_, sig) => sig.tactical_calc,
-            // The same file when ONNX Runtime has fallen back to tract.
-            Backend::Ort(o) => o.ort.sig.tactical_calc,
-            #[cfg(unix)]
-            Backend::Remote(r) => r.tactical_calc(),
-            Backend::Aoti(a) => a.tactical_calc(),
-        }
+        self.tactical.ver != 0
+    }
+
+    /// The tactical extension block the backend takes: the hosts that encode
+    /// its frames must have it on in this version (`ObsState::set_tactical`). A
+    /// remote `ADINFER2` server, a compiled checkpoint with `tactical_calc` and
+    /// an ONNX export with the `glob_tc` / `cand_tc` inputs take one.
+    #[must_use]
+    pub fn tactical(&self) -> Tactical {
+        self.tactical
+    }
+
+    /// Give a model that does not state its block's version `ver` instead of
+    /// the version 1 that is assumed ([`Tactical::asked`]). The frames tell
+    /// nothing of it, so this is the caller's word.
+    ///
+    /// # Errors
+    ///
+    /// The model states another version, or reads no block.
+    pub fn ask_tactical(&mut self, ver: u32) -> Result<(), String> {
+        self.tactical = self.tactical.asked(ver)?;
+        Ok(())
     }
 
     /// The backend answering now: `tract`, `ort-cpu`, `ort-dml`,
@@ -1119,6 +1204,27 @@ fn eval_tract(plan: &Plan, f: &Frame, sig: Signature) -> Result<Output, String> 
 #[cfg(test)]
 #[path = "../tests/support/signature_onnx.rs"]
 mod signature_onnx;
+
+#[cfg(test)]
+mod tactical_tests {
+    use super::*;
+
+    /// A version can be named for a model that only says it reads the block.
+    #[test]
+    fn the_tactical_version_asked_for() {
+        let t = |ver, stated| Tactical { ver, stated };
+        assert_eq!(Tactical::unstated(true), t(1, false));
+        assert_eq!(Tactical::unstated(false), t(0, false));
+        assert_eq!(t(1, false).asked(2), Ok(t(2, false)));
+        assert_eq!(t(1, false).asked(1), Ok(t(1, false)));
+        assert_eq!(t(2, true).asked(2), Ok(t(2, true)));
+        assert_eq!(t(0, false).asked(0), Ok(t(0, false)));
+        for (model, ver) in [(t(1, true), 2), (t(2, true), 1), (t(0, false), 1), (t(1, false), 0), (t(1, false), 3)] {
+            assert!(model.asked(ver).is_err(), "{model:?} {ver}");
+        }
+        assert!(Tactical::stated(3).is_err());
+    }
+}
 
 #[cfg(test)]
 mod dedup_tests {

@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::collate::{Contract, Encoded, Ref, POOLS};
 use super::domain_calc::{CAND_DC, GLOB_DC};
+use crate::model::Tactical;
 
 /// The element types of the C interface, with its codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +118,9 @@ pub struct Manifest {
     pub cuda: bool,
     pub precision: String,
     pub contract: Contract,
+    /// The tactical block the checkpoint reads (`contract.tactical_calc`), in
+    /// which version.
+    pub tactical: Tactical,
     /// Smallest first: by frames, then the widths.
     pub buckets: Vec<Bucket>,
 }
@@ -151,11 +155,11 @@ impl Manifest {
             _ => return Err(format!("device {}", doc["device"])),
         };
         let c = &doc["contract"];
-        // `tactical_calc` is also written as its schema version.
         let on = |k: &str| {
             c[k].as_bool()
                 .unwrap_or_else(|| c[k].as_i64().is_some_and(|v| v != 0))
         };
+        let tactical = parse_tactical(doc)?;
         if on("attend") {
             return Err("contract: attend=true is not supported".into());
         }
@@ -170,7 +174,7 @@ impl Manifest {
             },
             xmem: on("xmem"),
             domain_calc: on("domain_calc"),
-            tactical_calc: on("tactical_calc"),
+            tactical_calc: tactical.ver != 0,
         };
         let list = |v: &Value, k: &str| -> Result<Vec<Value>, String> {
             match v[k].as_array() {
@@ -208,6 +212,7 @@ impl Manifest {
             cuda,
             precision: doc["precision"].as_str().unwrap_or("?").to_string(),
             contract,
+            tactical,
             buckets,
         })
     }
@@ -221,6 +226,37 @@ impl Manifest {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// The tactical block of the manifest in `doc`: `tactical_calc` (or
+/// `tactical_calc_ver`), at the top or in `contract`, as the schema version or
+/// as a switch. A switch alone is version 1: the exports before version 2 have
+/// no more than that.
+fn parse_tactical(doc: &Value) -> Result<Tactical, String> {
+    let (mut switch, mut ver) = (None, None);
+    for (at, of) in [("", doc), ("contract: ", &doc["contract"])] {
+        for k in ["tactical_calc", "tactical_calc_ver"] {
+            let v = &of[k];
+            let here = match v {
+                Value::Null => continue,
+                Value::Bool(on) => Tactical::unstated(*on),
+                _ => v
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| format!("{at}{k}={v}"))
+                    .and_then(|v| Tactical::stated(v).map_err(|e| format!("{at}{k}: {e}")))?,
+            };
+            let on = here.ver != 0;
+            if *switch.get_or_insert(on) != on
+                || (here.stated && *ver.get_or_insert(here) != here)
+            {
+                return Err(format!(
+                    "{at}{k}={v} disagrees with the manifest's other tactical_calc"
+                ));
+            }
+        }
+    }
+    Ok(ver.unwrap_or_else(|| Tactical::unstated(switch == Some(true))))
 }
 
 fn parse_bucket(b: &Value, inputs: &[Value], outputs: &[Value]) -> Result<Bucket, String> {

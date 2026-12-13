@@ -63,7 +63,7 @@ fn play(n: u64, out: &mut Kinds) -> Result<(), String> {
         route_summary: true,
     };
     let mut latches = ObsState::default();
-    latches.set_tactical(true);
+    latches.set_tactical(1);
     let (mut host, mut rm) = Host::new_run_after_mode(latches, &cfg, mode)?;
     let mut x = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     // One run in four is the player's own; in the others every decision finds

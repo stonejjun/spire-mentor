@@ -389,7 +389,7 @@ impl RunTrack {
     fn arm(&mut self, model: &Model) {
         self.host
             .obs_state_mut()
-            .set_tactical(model.tactical_calc());
+            .set_tactical(model.tactical().ver);
     }
 
     /// Keep the fight a `combat_action` just read (its host and latches as

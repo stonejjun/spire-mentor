@@ -70,12 +70,13 @@ PY=/usr/local/bin/python CKPT=/root/sts2/gpu/model/v32260_ema.pt \
   - then `run_eval ... --infer remote:/tmp/ad0.sock`.
 - A self-check and timing against `check_framenet.py`'s frames: `python infer_server.py --ckpt v32260_ema.pt --selftest frames.npy`.
 
-## Checkpoints with `tactical_calc = 1` (`ADINFER2`)
+## Checkpoints with `tactical_calc` (`ADINFER2`)
 
-A checkpoint whose `config.model.tactical_calc` is 1 reads the tactical extension block (`glob_tc` 24 per frame, `cand_tc` 16 per candidate).
+A checkpoint whose `config.model.tactical_calc` is 1 or 2 reads the tactical extension block (`glob_tc` 24 per frame, `cand_tc` 16 per candidate). The number is the block's schema version. Version 2 differs in one column: `glob_tc[23]` is 13, not 0, in a Dread frame without a dominion (the boss fights), so that the model can tell it from a Standard one.
 
 - **Hello.** The server sends `b"ADINFER2" + (34, 22, 14, 24, 16)`. Each request is the `ADINFER1` request followed by `f32[24]` and `f32[C × 16]`. Replies are unchanged. Other checkpoints speak `ADINFER1`, byte for byte as before.
-- **Client.** `run_eval` reads the hello and turns the switch on for its run's host (`ObsState::set_tactical`), so every observed frame carries the block, the search worlds' too. Their records carry `"tactical_calc": 1`. Other examples do not turn it on: against such a server they exit with code 75 at the first call.
+- **Version.** A version 2 server sends `b"TACV" + u32 2` after its hello, in the same send. A version 1 server's hello is unchanged, so old clients still work with it; an old client against a version 2 server stops at its first reply (exit code 75). A server started from an `infer_server.py` older than this does not say its version: give `run_eval` `--tactical-calc 2` there. `run_eval` prints the version it plays with, and whether the model said so.
+- **Client.** `run_eval` reads the hello and turns the switch on for its run's host (`ObsState::set_tactical`), so every observed frame carries the block, the search worlds' too. Their records carry the version, `"tactical_calc": 1` or `2`. Other examples do not turn it on: against such a server they exit with code 75 at the first call.
 - **Server.** `--impl auto` (the default) sends a checkpoint with layers `BatchFrameNet` does not have (`POLICY_ONLY` in `infer_server.py`: `tactical_calc`, `domain_calc`, `xmem_attn`, `typed_stem`, …) through `--impl policy`: `sts2eval.policy_batch.BatchPolicy` from `AlphaDefect-Public` (`game-v0.114.0`, `b74e355` or later) behind this file's socket loop. Precision is `fp32_strict` (`--bf16` or `--dtype bf16`: `bf16_trunk`). `--stage-b`, `--selftest`, `--no-graphs`, `--length-batching` and `tf32` are batch-path flags.
 - **Adapter.** Build against an adapter whose `Host::observe` fills the block (`rust-adapter` `feat/adinfer2`).
 

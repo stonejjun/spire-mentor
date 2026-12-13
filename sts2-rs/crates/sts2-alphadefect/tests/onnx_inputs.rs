@@ -130,7 +130,7 @@ fn runs_feed_both_calculators(who: sts2_core::potions::CharacterId, seed: &str) 
     let model = Model::open("tract", file.path()).expect("dc tc");
     for mode in [GameMode::Standard, GameMode::Dread] {
         let mut carry = ObsState::default();
-        carry.set_tactical(model.tactical_calc());
+        carry.set_tactical(model.tactical().ver);
         let cfg = RunConfig {
             seed: seed.into(),
             ascension: 10,

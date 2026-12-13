@@ -254,6 +254,33 @@ fn an_overflowing_batch_is_split() {
     assert_eq!(split(&m.buckets, &[]).count(), 0);
 }
 
+/// `export_aoti` writes the checkpoint's version at the top and a switch in the
+/// contract; the exports before it had the switch alone.
+#[test]
+fn the_manifest_names_the_tactical_version() {
+    let x = Fixture::load();
+    let of = |edit: &dyn Fn(&mut Value)| {
+        let mut m = x.head["manifest"].clone();
+        edit(&mut m);
+        let m = Manifest::parse(&m).expect("a manifest");
+        assert_eq!(m.contract.tactical_calc, m.tactical.ver != 0);
+        (m.tactical.ver, m.tactical.stated)
+    };
+    assert_eq!(of(&|m| m["contract"]["tactical_calc"] = true.into()), (1, false));
+    for ver in [1, 2] {
+        let both = |m: &mut Value| {
+            m["tactical_calc"] = ver.into();
+            m["contract"]["tactical_calc"] = true.into();
+        };
+        assert_eq!(of(&both), (ver, true));
+        assert_eq!(of(&|m| m["contract"]["tactical_calc"] = ver.into()), (ver, true));
+        assert_eq!(
+            of(&|m| m["contract"]["tactical_calc_ver"] = ver.into()),
+            (ver, true)
+        );
+    }
+}
+
 #[test]
 fn refusals() {
     let x = Fixture::load();
@@ -294,6 +321,25 @@ fn refusals() {
     bad(&|m| m["contract"]["attend"] = true.into(), "attend");
     bad(&|m| m["contract"]["dedup"] = "ooc".into(), "dedup");
     bad(&|m| m["contract"]["domain_calc"] = false.into(), "glob_dc");
+    bad(&|m| m["tactical_calc"] = 3.into(), "tactical_calc: tactical block version 3");
+    bad(&|m| m["tactical_calc"] = (-1).into(), "tactical_calc=-1");
+    bad(&|m| m["tactical_calc"] = "2".into(), "tactical_calc=\"2\"");
+    bad(&|m| m["tactical_calc"] = 0.into(), "disagrees");
+    bad(&|m| m["contract"]["tactical_calc"] = 3.into(), "version 3");
+    bad(
+        &|m| {
+            m["tactical_calc"] = 2.into();
+            m["contract"]["tactical_calc"] = 1.into();
+        },
+        "disagrees",
+    );
+    bad(
+        &|m| {
+            m["tactical_calc"] = 2.into();
+            m["contract"]["tactical_calc"] = false.into();
+        },
+        "disagrees",
+    );
     bad(
         &|m| m["input_specs"][0]["name"] = "tok_priv".into(),
         "tok_priv",

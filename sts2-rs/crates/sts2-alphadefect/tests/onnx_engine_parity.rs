@@ -57,7 +57,7 @@ fn frames(tract: &Model, per_run: usize) -> Vec<Frame> {
             route_summary: true,
         };
         let mut carry = ObsState::default();
-        carry.set_tactical(tract.tactical_calc());
+        carry.set_tactical(tract.tactical().ver);
         let (mut host, mut rm) = Host::new_run_after_mode(carry, &cfg, mode).expect("run");
         let mut stepped = false;
         for _ in 0..per_run {
