@@ -29,6 +29,21 @@ pub trait Evaluator {
         expect: &[&str],
     ) -> std::result::Result<Pick, String>;
 
+    /// [`Self::evaluate`] at a position ahead of the request (a route's
+    /// hop): an evaluator that keeps the request's own read or run state
+    /// must not take this one for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`].
+    fn evaluate_ahead(
+        &mut self,
+        rm: &mut RunManager,
+        expect: &[&str],
+    ) -> std::result::Result<Pick, String> {
+        self.evaluate(rm, expect)
+    }
+
     /// The picks the open card grant already took (`R_SEL_PICKED`): a
     /// rebuild that replays them in the engine does so behind the
     /// driver's back, which counts only the picks it sees taken (GH #1677).
@@ -2420,7 +2435,7 @@ fn instinct_route(
                 Some(clamp(crate::route::round_half_even(max_hp))),
                 Some(clamp(gold)),
             );
-            let pick = ev.evaluate(&mut hop_rm, &["MAP"]).ok()?;
+            let pick = ev.evaluate_ahead(&mut hop_rm, &["MAP"]).ok()?;
             let action = first_action(&pick, pick.best);
             let col = py::get(&action, "col");
             children.iter().find(|c| py::eq(&json!(c.0), col)).copied()
@@ -2554,6 +2569,50 @@ mod tests {
         assert_eq!(a["best"]["index"], 0);
         assert!(a.get("potion_first").is_none());
         assert!(!a["note"].as_str().unwrap().contains("first"));
+    }
+
+    /// One way on is answered without the model, and its route is read as
+    /// what it is: positions ahead, never the request's own.
+    #[test]
+    fn a_lone_paths_route_is_read_ahead_only() {
+        use crate::graft::tests::{reference_run, screen_map, seedless_message};
+        struct Ahead(usize);
+        impl Evaluator for Ahead {
+            fn evaluate(
+                &mut self,
+                _: &mut RunManager,
+                _: &[&str],
+            ) -> std::result::Result<Pick, String> {
+                panic!("a hop read as the request's position")
+            }
+            fn evaluate_ahead(
+                &mut self,
+                rm: &mut RunManager,
+                _: &[&str],
+            ) -> std::result::Result<Pick, String> {
+                assert!(rm.run_state.total_floor > 1, "a floor ahead");
+                self.0 += 1;
+                Err("probe".into())
+            }
+        }
+        let map = screen_map(&reference_run(1));
+        let mut msg = seedless_message(&map, 1);
+        msg["type"] = json!("map_select");
+        // Each first row node as the one way on; a fork behind it is read.
+        let mut forks = 0;
+        for node in dicts(&map, "nodes") {
+            if node["row"] != json!(1) {
+                continue;
+            }
+            let mut node = node.clone();
+            node["index"] = json!(0);
+            msg["nodes"] = json!([node]);
+            let mut ev = Ahead(0);
+            let advice = super::map(&mut ev, &msg, "v0.111.0").expect("an answer");
+            assert_eq!(advice["best"]["index"], 0);
+            forks += ev.0;
+        }
+        assert!(forks > 0, "no route met a fork");
     }
 
     #[test]

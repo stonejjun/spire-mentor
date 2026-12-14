@@ -814,6 +814,20 @@ impl<'a> AdEvaluator<'a> {
             root: None,
         }
     }
+
+    /// The model's pick at `rm` read on the copy `host`, which is dropped:
+    /// nothing of the request's own read or the run's host moves.
+    fn read_aside(
+        &self,
+        mut host: Host,
+        stepped: bool,
+        rm: &mut RunManager,
+    ) -> Result<Pick, String> {
+        let t0 = Instant::now();
+        let f = host.observe(rm, stepped)?;
+        let out = self.model.eval(&f.frame)?;
+        pick_of(&host, &f.kind, &out, t0.elapsed().as_secs_f64() * 1000.0)
+    }
 }
 
 /// The model's pick over the host's candidates at `rm`.
@@ -888,6 +902,20 @@ impl Evaluator for AdEvaluator<'_> {
         true
     }
 
+    /// A route's hop stands on a floor the run has not reached. Where the
+    /// screen had one way on and read nothing (a corridor), the hop is the
+    /// evaluator's first call, and must not become the request's read: its
+    /// estimate would be a later floor's, and the run's host would go on
+    /// from there.
+    fn evaluate_ahead(&mut self, rm: &mut RunManager, expect: &[&str]) -> Result<Pick, String> {
+        if self.after_first.is_some() {
+            return self.evaluate(rm, expect);
+        }
+        configure(rm);
+        self.history.apply(rm);
+        self.read_aside(self.host.clone(), self.stepped, rm)
+    }
+
     fn evaluate(&mut self, rm: &mut RunManager, expect: &[&str]) -> Result<Pick, String> {
         let t0 = Instant::now();
         configure(rm);
@@ -895,13 +923,7 @@ impl Evaluator for AdEvaluator<'_> {
         if let Some(after) = &self.after_first {
             // A later position of the same request (a route hop): read on a
             // copy, leaving the run's host and latches as the first left them.
-            let mut h = after.clone();
-            let got = (|| {
-                let f = h.observe(rm, true)?;
-                let out = self.model.eval(&f.frame)?;
-                pick_of(&h, &f.kind, &out, t0.elapsed().as_secs_f64() * 1000.0)
-            })();
-            return got;
+            return self.read_aside(after.clone(), true, rm);
         }
         if let Some(b) = &self.block {
             b.apply_run(rm, self.host.obs_state_mut());
@@ -4037,6 +4059,58 @@ mod tests {
             t.restart(None);
             assert_eq!(t.host.obs_state().format(), format);
         }
+    }
+
+    /// One way on from a corridor: the route is read ahead from it, on floors
+    /// the run has not reached, and none of it becomes the request's read or
+    /// moves the run's host. The estimate is then read where the run stands.
+    #[test]
+    fn test_lone_option_map_estimate_is_current_floor() {
+        use crate::model::signature_onnx::{write, Graph};
+        sts2_advisor::serve::install_engine();
+        let mut state: Value = include_str!("../tests/fixtures/silent_v0115_requests.jsonl")
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).expect("a request"))
+            .find(|r| r["advice_for"] == json!("map_select"))
+            .expect("a map request");
+        let nodes = state["nodes"].as_array_mut().expect("nodes");
+        nodes.truncate(1);
+        // The act graph as the mod lists it, which a route is read on.
+        let rows = state["map"]["rows"].as_array().expect("rows").clone();
+        state["map"]["nodes"] = rows
+            .iter()
+            .flat_map(|r| r.as_array().expect("a row").clone())
+            .filter(|n| n["row"] != json!(0))
+            .collect();
+        let file = write(Graph::DcTc);
+        let model = Model::load(file.path()).expect("the model");
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_115_0);
+        let mut t = RunTrack::default();
+        t.arm(&model);
+        let mut before = t.host.clone();
+        let mut ev = AdEvaluator::new(&model, &mut t.host, false, false);
+        let advice = screens::map(&mut ev, &state, "v0.115.0").expect("an answer");
+        assert!(
+            advice["path"].as_array().is_some_and(|p| p.len() > 1),
+            "the route is read: {advice}"
+        );
+        assert!(ev.first.is_none() && ev.pick.is_none() && ev.actions.is_empty());
+        drop(ev);
+        // The run's own position, read after the route as before it.
+        let here = |host: &mut Host| {
+            let (mut rm, _) = graft::graft_run(&state, "v0.115.0").expect("a graft");
+            let floor = rm.run_state.total_floor;
+            let mut ev = AdEvaluator::new(&model, host, false, false);
+            ev.evaluate(&mut rm, &[]).expect("a read");
+            (ev.first.take().expect("the read").frame, floor)
+        };
+        let (after, floor) = here(&mut t.host);
+        let (fresh, _) = here(&mut before);
+        assert_eq!(after.header, fresh.header);
+        assert_eq!((after.ti, after.tf), (fresh.ti, fresh.tf));
+        let asked = state["floor"].as_i64().zip(state["act"].as_i64());
+        let asked = asked.map(|(f, a)| sts2_core::runstate::engine_total_floor(f, a));
+        assert_eq!(asked, Some(floor.into()), "the floor the player stands on");
     }
 
     #[test]
