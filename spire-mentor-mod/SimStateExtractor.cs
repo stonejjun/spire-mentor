@@ -1072,6 +1072,12 @@ public static class SimStateExtractor
     /// covers every relic with a visible counter, not just a hardcoded list --
     /// plus the counter-less once-per-combat latches, see
     /// <see cref="SafeRelicCounter"/>.
+    ///
+    /// <para><c>is_used_up</c> and <c>status</c> carry the spent bit of the
+    /// relics that have no counter to carry it (Lizard Tail, Maw Bank, Silken
+    /// Tress, Bathrobes: <c>counter</c> is null before and after). Both are
+    /// read through a delegate so that a build without the member loses that
+    /// one field (to the game's default), not the whole relic.</para>
     /// </summary>
     public static Dictionary<string, object?> SerializeRelic(RelicModel relic)
     {
@@ -1087,6 +1093,8 @@ public static class SimStateExtractor
                 ["stack_count"] = relic.StackCount,
                 ["is_wax"] = relic.IsWax,
                 ["is_melted"] = relic.IsMelted,
+                ["is_used_up"] = SafeBool(() => relic.IsUsedUp),
+                ["status"] = SafeString(() => relic.Status.ToString()) ?? "Normal",
             };
         }
         catch (Exception ex)

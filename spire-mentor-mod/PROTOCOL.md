@@ -142,6 +142,8 @@ identical everywhere.
 | `stack_count` | int | For stackable relics (e.g. Circlet). |
 | `is_wax` | bool | Wax Choker mechanic. |
 | `is_melted` | bool | Melt mechanic. |
+| `is_used_up` | bool | `RelicModel.IsUsedUp`: the relic is spent for the rest of the run. Overridden by Lizard Tail, Winged Boots, Maw Bank, Silken Tress, Silver Crucible, Toy Box, Wongo's Mystery Ticket, Bathrobes, Bone Tea, Ember Tea and Tea of Discourtesy; false for every other relic. Absent in older mod builds: read absence as unknown, not as false. |
+| `status` | string | `RelicModel.Status`: `Normal`\|`Active`\|`Disabled`, the icon's UI state (not saved by the game). Also `Disabled` on some relics that are not used up (Lava Rock once triggered in this session, Pumpkin Candle at 0, Wuppy at 0 HP, Pael's Tooth with no cards left), and `Active` marks an armed relic. Use `is_used_up` for the spent bit. Absent in older mod builds. |
 
 ### Potion object (potion slot)
 
