@@ -681,12 +681,27 @@ pub fn graft_run(state: &Value, version: &str) -> Result<(RunManager, Vec<String
         if matches!(name.as_str(), "TOY_BOX" | "POCKETWATCH") {
             continue;
         }
+        // Winged Boots show the uses left of their three; the engine counts
+        // the uses.
+        if name == "WINGED_BOOTS" {
+            if let Ok(left @ 0..=3) = i32::try_from(*shown) {
+                rm.run_state.relic_counters.insert(id, 3 - left);
+            }
+            continue;
+        }
         let engine = sts2_e2e::snapshot::engine_counter(name, *shown).unwrap_or(*shown);
         if sts2_e2e::snapshot::display_counter(name, engine) != Some(*shown) {
             continue;
         }
         if let Ok(v) = i32::try_from(engine) {
             rm.run_state.relic_counters.insert(id, v);
+        }
+    }
+    // What a relic's used-up mark and status say and no number shows: a spent
+    // Lizard Tail saves nobody again, and the encoder reads it as spent.
+    for (name, engine) in &snap.relic_states {
+        if let Some(id) = sts2_content::names::relic_id_from_str_any_build(name) {
+            rm.run_state.relic_counters.insert(id, *engine);
         }
     }
     // Obtaining a relic takes it out of the relic pools (C# `RelicCmd.Obtain`):
@@ -1161,6 +1176,48 @@ pub(crate) mod tests {
         assert_eq!(c.get(&RelicId::BookOfFiveRings), Some(&4), "{notes:?}");
         // The game counts Sword of Stone's elites up, the engine down.
         assert_eq!(c.get(&RelicId::SwordOfStone), Some(&3), "{notes:?}");
+    }
+
+    /// A relic's used-up mark and status are the rebuilt run's: a spent
+    /// Lizard Tail shows no number, so without them the run was rebuilt with
+    /// one that would still revive.
+    #[test]
+    fn a_used_up_relic_is_rebuilt_spent() {
+        use sts2_core::RelicId;
+        sts2_content::relics::dispatch::install_default_registry();
+        let counters = |relics: serde_json::Value| {
+            let mut msg = seedless_message(&screen_map(&reference_run(1)), 1);
+            msg["run_state"]["relics"] = relics;
+            let (rm, _) = graft_run(&msg, "v0.111.0").expect("graft");
+            rm.run_state.relic_counters.clone()
+        };
+        let c = counters(json!([
+            {"id": "LIZARD_TAIL", "is_used_up": true, "status": "Disabled"},
+            {"id": "BONE_TEA", "is_used_up": true, "status": "Disabled"},
+            {"id": "WINGED_BOOTS", "is_used_up": true, "status": "Disabled"},
+            {"id": "MAW_BANK", "is_used_up": true, "status": "Disabled"},
+            {"id": "LAVA_ROCK", "is_used_up": false, "status": "Disabled"},
+            {"id": "VENERABLE_TEA_SET", "is_used_up": false, "status": "Active"},
+        ]));
+        assert_eq!(c.get(&RelicId::LizardTail), Some(&1));
+        assert_eq!(c.get(&RelicId::BoneTea), Some(&0));
+        assert_eq!(c.get(&RelicId::WingedBoots), Some(&3));
+        assert_eq!(c.get(&RelicId::MawBank), Some(&1));
+        assert_eq!(c.get(&RelicId::LavaRock), Some(&1));
+        assert_eq!(c.get(&RelicId::VenerableTeaSet), Some(&1));
+        // An older mod sends the status alone, or neither.
+        let c = counters(json!([{"id": "LIZARD_TAIL", "status": "Disabled"}]));
+        assert_eq!(c.get(&RelicId::LizardTail), Some(&1));
+        for fresh in [
+            json!([{"id": "LIZARD_TAIL"}, {"id": "WINGED_BOOTS", "counter": 3}]),
+            json!([{"id": "LIZARD_TAIL", "is_used_up": false, "status": "Normal"},
+                   {"id": "WINGED_BOOTS", "counter": 2, "is_used_up": false, "status": "Normal"}]),
+        ] {
+            let used = i32::from(fresh[1]["counter"] == 2);
+            let c = counters(fresh);
+            assert_eq!(c.get(&RelicId::LizardTail).copied().unwrap_or(0), 0);
+            assert_eq!(c.get(&RelicId::WingedBoots), Some(&used));
+        }
     }
 
     /// GH #1760: a held relic is out of the rebuilt run's relic pools.

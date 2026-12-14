@@ -154,6 +154,12 @@ pub struct RunSnapshot {
     /// `(registry relic id, counter)` for each relic the board shows a
     /// counter on, the game's number (`counter`, C# `DisplayAmount`).
     pub relic_counters: Vec<(String, i64)>,
+    /// `(registry relic id, engine counter)` for each relic whose used-up
+    /// mark or status says what no number shows (`is_used_up`, `status`;
+    /// `sts2_content::relics::board_state`). Absent on persisted snapshots
+    /// from before the mod sent them.
+    #[serde(default)]
+    pub relic_states: Vec<(String, i32)>,
     pub potions: Vec<String>,
     pub potion_slots: i64,
     /// The act map graph as the mod serialized it, or `None`.
@@ -464,6 +470,44 @@ fn relic_counters_from_wire(entries: &[Value]) -> Vec<(String, i64)> {
         .collect()
 }
 
+/// A mod relic's used-up mark and status.
+pub(crate) fn relic_board_state(
+    relic: &Value,
+) -> sts2_content::relics::board_state::BoardState<'_> {
+    sts2_content::relics::board_state::BoardState {
+        used_up: relic.get("is_used_up").and_then(Value::as_bool),
+        status: relic.get("status").and_then(Value::as_str),
+        melted: relic.get("is_melted").and_then(Value::as_bool) == Some(true),
+    }
+}
+
+/// The build a message names; the engine's default where it names none (or
+/// one the importer refuses elsewhere).
+pub(crate) fn board_version(named: Option<&Value>) -> sts2_core::GameVersion {
+    named
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default()
+}
+
+/// The engine counters the board's relics state without a number.
+fn relic_states_from_wire(
+    entries: &[Value],
+    version: sts2_core::GameVersion,
+) -> Vec<(String, i32)> {
+    entries
+        .iter()
+        .filter_map(|raw| {
+            let id = raw.get("id").and_then(Value::as_str)?.trim();
+            let id = id.strip_prefix("RELIC.").unwrap_or(id);
+            let relic = sts2_content::names::relic_id_from_str_any_build(id)?;
+            let shown = raw.get("counter").and_then(Value::as_i64).is_some();
+            let n = relic_board_state(raw).engine_counter(relic, version, shown)?;
+            Some((relic.to_python_name().to_string(), n))
+        })
+        .collect()
+}
+
 fn ids_from_wire(
     entries: &[Value],
     template: &'static str,
@@ -620,6 +664,7 @@ pub fn run_snapshot(
             warnings,
         ),
         relic_counters: relic_counters_from_wire(arr("relics")),
+        relic_states: relic_states_from_wire(arr("relics"), board_version(msg.get("game_version"))),
         potions: ids_from_wire(
             arr("potions"),
             LEFT_OUT[2],

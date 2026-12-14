@@ -26,6 +26,7 @@
 
 use sts2_core::{PowerKind, RelicKind};
 
+pub mod board_state;
 pub mod common;
 pub mod dispatch;
 pub mod event_reward;

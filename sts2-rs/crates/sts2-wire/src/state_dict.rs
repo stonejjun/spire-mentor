@@ -607,6 +607,25 @@ pub struct ParsedRelic {
     /// (`CombatState.cs:130-137`), so the rebuilt state must keep its
     /// hooks silent. Absent on the wire → `false`.
     pub is_melted: bool,
+    /// C# `RelicModel.IsUsedUp`, where the producer says it.
+    pub is_used_up: Option<bool>,
+    /// C# `RelicModel.Status` by name, where the producer says it.
+    pub status: Option<String>,
+}
+
+impl ParsedRelic {
+    /// The engine counter: what the relic's used-up mark and status say
+    /// (`sts2_content::relics::board_state`), else the wire's number.
+    fn engine_counter(&self, version: sts2_core::GameVersion) -> Option<i32> {
+        let board = sts2_content::relics::board_state::BoardState {
+            used_up: self.is_used_up,
+            status: self.status.as_deref(),
+            melted: self.is_melted,
+        };
+        sts2_content::names::relic_id_from_str_any_build(self.kind.python_name())
+            .and_then(|id| board.engine_counter(id, version, self.counter.is_some()))
+            .or(self.counter)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1517,11 +1536,20 @@ fn parse_relic_list<V: WireValue>(value: &V, path: &str) -> WireResult<Vec<Parse
         };
         let is_wax = flag("is_wax")?;
         let is_melted = flag("is_melted")?;
+        let is_used_up = extract_optional(&rd, "is_used_up")
+            .is_some()
+            .then(|| flag("is_used_up"))
+            .transpose()?;
+        let status = extract_optional(&rd, "status")
+            .map(|_| extract_str(&rd, &rp, "status"))
+            .transpose()?;
         relics.push(ParsedRelic {
             kind,
             counter,
             is_wax,
             is_melted,
+            is_used_up,
+            status,
         });
     }
     Ok(relics)
@@ -4384,7 +4412,8 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
     let mut relics = Vec::with_capacity(parsed.player.relics.len());
     for (raw, r) in (1_u32..).zip(parsed.player.relics.iter()) {
         let id = NonZeroU32::new(raw).expect("non-zero relic id");
-        let mut counter = r.counter.unwrap_or(0);
+        let shown = r.engine_counter(parsed.game_version);
+        let mut counter = shown.unwrap_or(0);
         // RedSkull's `_strengthApplied` latch is a pure function of the wire:
         // C# keeps `StrengthApplied == (hp <= 50% max)` at every quiescent
         // point (RedSkull.cs re-probes on every HP change), so derive it
@@ -4411,7 +4440,7 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         // they reach `Combats * Relics` (`IsUsedUp`), so a wire without it is
         // a spent Toy Box. Rebuilt at 0 it showed again and would melt more
         // wax relics (GH #1738).
-        if r.kind == RelicKind::ToyBox && r.counter.is_none() {
+        if r.kind == RelicKind::ToyBox && shown.is_none() {
             let relics = sts2_content::relics::shop_event::toy_box_relics(parsed.game_version);
             counter = sts2_content::relics::shop_event::TOY_BOX_COMBATS
                 * i32::try_from(relics).unwrap_or(i32::MAX);
@@ -5467,7 +5496,7 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
                 .unwrap_or(0)
                 + 1;
             // Ripple Basin's Attacks this turn, as ours.
-            let counter = match (r.kind, r.counter) {
+            let counter = match (r.kind, r.engine_counter(parsed.game_version)) {
                 (RelicKind::RippleBasin, None) => attacks_this_turn(a.cards_played_this_turn),
                 (_, c) => c.unwrap_or(0),
             };

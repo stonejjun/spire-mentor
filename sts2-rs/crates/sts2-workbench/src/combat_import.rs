@@ -637,8 +637,14 @@ fn instance_flags(card: &Value) -> Vec<&'static str> {
 }
 
 /// `_translate_relic` (both stages): a registry-valid `id`, else the title
-/// map, else a leaked loc key; `counter` / `is_wax` / `is_melted` forwarded.
-fn translate_relic(relic: &Value, path: &str) -> Result<Value, UnsupportedState> {
+/// map, else a leaked loc key; `counter` / `is_wax` / `is_melted` forwarded,
+/// `is_used_up` / `status` read into the counter (a spent Lizard Tail shows
+/// no number: without them the fight rebuilt a fresh one).
+fn translate_relic(
+    relic: &Value,
+    path: &str,
+    version: sts2_core::GameVersion,
+) -> Result<Value, UnsupportedState> {
     let mut relic_id: Option<String> = get(relic, "id")
         .and_then(str_of)
         .map(|s| s.trim().to_uppercase())
@@ -660,10 +666,22 @@ fn translate_relic(relic: &Value, path: &str) -> Result<Value, UnsupportedState>
     }
     let mut out = Map::new();
     out.insert("id".into(), json!(relic_id));
-    out.insert(
-        "counter".into(),
-        int_of(relic.get("counter")).map_or(Value::Null, |c| json!(c)),
-    );
+    // What the used-up mark and the status say is the counter: disclosed, so
+    // a carried mirror takes it over its own.
+    let shown = int_of(relic.get("counter"));
+    let counter = relic_id
+        .as_deref()
+        .and_then(sts2_content::names::relic_id_from_str_any_build)
+        .and_then(|id| {
+            crate::state_import::relic_board_state(relic).engine_counter(
+                id,
+                version,
+                shown.is_some(),
+            )
+        })
+        .map(i64::from)
+        .or(shown);
+    out.insert("counter".into(), counter.map_or(Value::Null, |c| json!(c)));
     if truthy(relic.get("is_wax")) {
         out.insert("is_wax".into(), json!(true));
     }
@@ -1209,6 +1227,7 @@ fn class_of_character_id(id: &str) -> Option<&'static str> {
 fn translate_ally(
     ally: &Value,
     i: usize,
+    version: sts2_core::GameVersion,
     next_idx: &mut i64,
     warnings: &mut Vec<String>,
 ) -> Result<(Value, Option<String>), UnsupportedState> {
@@ -1255,7 +1274,7 @@ fn translate_ally(
     if let Some(relics_raw) = ally.get("relics").and_then(Value::as_array) {
         let mut relics = Vec::new();
         for (j, r) in relics_raw.iter().enumerate() {
-            match translate_relic(r, &format!("{path}.relics[{j}]")) {
+            match translate_relic(r, &format!("{path}.relics[{j}]"), version) {
                 Ok(v) => relics.push(v),
                 Err(e) => warnings.push(format!("dropped a teammate relic ({e})")),
             }
@@ -1381,6 +1400,7 @@ pub fn combat_wire_from_bridge(
     if !board.is_object() {
         return unsupported("$: the fight is not a JSON object");
     }
+    let version = crate::state_import::board_version(board.get("game_version"));
     let mut warnings: Vec<String> = Vec::new();
     let empty = json!({});
     let player = board
@@ -1462,7 +1482,7 @@ pub fn combat_wire_from_bridge(
     // Relics (soft), potions (soft), player powers (soft).
     let mut relics = Vec::new();
     for (i, r) in arr(run_state, "relics").iter().enumerate() {
-        match translate_relic(r, &format!("$.player.relics[{i}]")) {
+        match translate_relic(r, &format!("$.player.relics[{i}]"), version) {
             // A relic that only acts when it is picked up (Neow's Sacrifice,
             // Dowsing Rod) has no combat side, and the engine's fight refuses
             // the whole board over one.
@@ -1683,7 +1703,7 @@ pub fn combat_wire_from_bridge(
         .filter(|a| a.is_object())
         .enumerate()
     {
-        let (ally, net_id) = translate_ally(a, i, &mut next_idx, &mut warnings)?;
+        let (ally, net_id) = translate_ally(a, i, version, &mut next_idx, &mut warnings)?;
         if let Some(net_id) = net_id {
             seats.insert(net_id, i as i64 + 1);
         }
@@ -1723,6 +1743,61 @@ pub fn room_type_of(board: &Value) -> sts2_core::runstate::RoomType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const V: sts2_core::GameVersion = sts2_core::GameVersion::V0_115_0;
+
+    /// A spent relic shows no number, so its used-up mark (an older mod's:
+    /// its status) is the only word of it; it reaches the engine's counter.
+    #[test]
+    fn a_used_up_relic_reaches_the_engine_spent() {
+        let counter = |r: Value| translate_relic(&r, "$", V).expect("a relic")["counter"].clone();
+        let tail = |extra: Value| {
+            let mut r = json!({"id": "LIZARD_TAIL", "name": "Lizard Tail", "counter": null});
+            r.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            r
+        };
+        assert_eq!(
+            counter(tail(json!({"is_used_up": true, "status": "Disabled"}))),
+            1
+        );
+        assert_eq!(counter(tail(json!({"status": "Disabled"}))), 1);
+        assert!(counter(tail(json!({"is_used_up": false, "status": "Normal"}))).is_null());
+        assert!(counter(tail(json!({}))).is_null());
+        assert_eq!(
+            counter(json!({"id": "WINGED_BOOTS", "counter": null, "is_used_up": true})),
+            3
+        );
+        assert_eq!(
+            counter(json!({"id": "BONE_TEA", "counter": null, "is_used_up": false})),
+            1
+        );
+        let board = |used: bool| {
+            json!({
+                "type": "combat_action", "round": 1, "game_version": "v0.115.0",
+                "hand": [{"id": "STRIKE_SILENT", "cost": 1}],
+                "player": {"hp": 30, "max_hp": 70, "energy": 3},
+                "enemies": [],
+                "run_state": {"character": "SILENT", "master_deck": [], "relics": [
+                    {"id": "RING_OF_THE_SNAKE", "counter": null, "is_used_up": false, "status": "Normal"},
+                    {"id": "LIZARD_TAIL", "counter": null, "is_used_up": used,
+                     "status": if used { "Disabled" } else { "Normal" }},
+                ]},
+            })
+        };
+        for used in [true, false] {
+            let (wire, _) = combat_wire_from_bridge(&board(used), "Silent", 10).expect("a wire");
+            let parsed = sts2_wire::parse_json(&wire).expect("a parsed wire");
+            let state = sts2_wire::state_from_dict_impl(&parsed).expect("a fight");
+            let tail = state
+                .relics
+                .iter()
+                .find(|r| r.kind == sts2_core::RelicKind::LizardTail)
+                .expect("the tail");
+            assert_eq!(tail.counter, i32::from(used));
+        }
+    }
 
     #[test]
     fn the_character_is_read_off_the_first_prefixed_card() {
@@ -1809,7 +1884,7 @@ mod tests {
     /// The Fool's starter relic (v0.113.0-only) by id, its title localized.
     #[test]
     fn a_later_builds_relic_is_kept_by_id() {
-        let r = translate_relic(&json!({"id": "SONG_BOW", "name": "노래의 활"}), "$").unwrap();
+        let r = translate_relic(&json!({"id": "SONG_BOW", "name": "노래의 활"}), "$", V).unwrap();
         assert_eq!(r["id"], "SONG_BOW");
     }
 
@@ -1955,7 +2030,7 @@ mod tests {
     #[cfg(workbench_game_data)] // asserts on real game text (see build.rs)
     #[test]
     fn relics_potions_orbs() {
-        let r = translate_relic(&json!({"id": "burning_blood", "name": "Wax Burning Blood", "counter": null, "is_wax": true}), "$").unwrap();
+        let r = translate_relic(&json!({"id": "burning_blood", "name": "Wax Burning Blood", "counter": null, "is_wax": true}), "$", V).unwrap();
         assert_eq!(
             r,
             json!({"id": "BURNING_BLOOD", "counter": null, "is_wax": true})
@@ -1963,11 +2038,12 @@ mod tests {
         let r = translate_relic(
             &json!({"id": "NOPE", "name": "Burning Blood", "counter": 3}),
             "$",
+            V,
         )
         .unwrap();
         assert_eq!(r["id"], "BURNING_BLOOD");
         assert_eq!(r["counter"], 3);
-        assert!(translate_relic(&json!({"id": "NOPE", "name": "Not A Relic"}), "$").is_err());
+        assert!(translate_relic(&json!({"id": "NOPE", "name": "Not A Relic"}), "$", V).is_err());
         let mut w = Vec::new();
         assert_eq!(
             translate_potion(&json!({"slot": 0, "empty": true}), "$", &mut w),
