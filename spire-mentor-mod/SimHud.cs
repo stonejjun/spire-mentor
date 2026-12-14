@@ -179,6 +179,7 @@ internal sealed class SimHud
             _latestDecision = decision;
             // The grade book for the play the human makes from this position.
             SimMoveFeedback.Instance.OnAdvice(advice, player);
+            SimTopBarWinRate.Instance.OnAdvice(advice);
             RenderAdvice(advice, player);
         });
     }
@@ -201,7 +202,11 @@ internal sealed class SimHud
             return;
         }
         SimToolbar.Instance.SetLastAction(actionSummary);
-        RunOnMainThread(() => RenderAdvice(advice, player));
+        RunOnMainThread(() =>
+        {
+            SimTopBarWinRate.Instance.OnAdvice(advice);
+            RenderAdvice(advice, player);
+        });
     }
 
     /// <summary>Advisor backend state, shown on the toolbar's status line

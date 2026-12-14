@@ -368,13 +368,19 @@ internal static class AlphaDefectBlock
                 }
             }
         }
-        // Fool.cs 7-10: the melodies played this turn (MelodyCmd, v0.113.0 on).
+        // Fool.cs 7-10: the melodies (MelodyCmd, v0.113.0 on). v0.115.0 asks
+        // which are held (played since the last MelodyCmd.LoseAll) under new
+        // names, as AlphaDefect's Memo.cs does; older builds, which were played
+        // this turn.
         Type? melody = typeof(CombatManager).Assembly.GetType("MegaCrit.Sts2.Core.Commands.MelodyCmd");
-        object? Call(string name) => melody?.GetMethod(name, BindingFlags.Public | BindingFlags.Static)?.Invoke(null, new object[] { me });
-        fool[7] = Call("PlayedWahThisTurn") is true ? 1 : 0;
-        fool[8] = Call("PlayedChoThisTurn") is true ? 1 : 0;
-        fool[9] = Call("PlayedKiThisTurn") is true ? 1 : 0;
-        fool[10] = Num(Call("MelodiesThisTurn"));
+        object? Call(string name, string before) =>
+            (melody?.GetMethod(name, BindingFlags.Public | BindingFlags.Static)
+                ?? melody?.GetMethod(before, BindingFlags.Public | BindingFlags.Static))
+            ?.Invoke(null, new object[] { me });
+        fool[7] = Call("HasWahMelody", "PlayedWahThisTurn") is true ? 1 : 0;
+        fool[8] = Call("HasChoMelody", "PlayedChoThisTurn") is true ? 1 : 0;
+        fool[9] = Call("HasKiMelody", "PlayedKiThisTurn") is true ? 1 : 0;
+        fool[10] = Num(Call("MelodyCount", "MelodiesThisTurn"));
 
         Arrows(me, cs, block);
 

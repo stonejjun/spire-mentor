@@ -94,7 +94,7 @@ public sealed class SimConfig
     /// (`--record-requests`), so a live decision can be replayed exactly
     /// (`SimAdvisor --replay`). Unset (null): on only in an AlphaDefect test
     /// install (the advisor beside the mod carries
-    /// a `data/alphadefect/fool_&lt;version&gt;.onnx` model), off in the Workshop build.
+    /// a `data/alphadefect/&lt;character&gt;_&lt;version&gt;.onnx` model), off in the Workshop build.
     /// </summary>
     public bool? RecordRequests { get; private set; } = null;
 

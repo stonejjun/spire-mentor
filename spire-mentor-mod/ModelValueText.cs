@@ -23,7 +23,9 @@ namespace SpireMentor;
 /// <summary>V4 survival-head milestone probabilities (0..1).</summary>
 public sealed record RunMilestones(double Act1Boss, double Act2Boss, double Act3Boss1, double Win);
 
-/// <summary>What a model brain says about the position.</summary>
+/// <summary>What a model brain says about the position. <c>PRun</c> is the
+/// survival head's win milestone; <c>PRunHazard</c> (`p_run_hazard`) the same
+/// head's product of per-floor survival from the current floor on.</summary>
 public sealed record ModelValue(
     string Model,
     double? Ev,
@@ -31,7 +33,8 @@ public sealed record ModelValue(
     double? HpLossMean,
     double? PRun = null,
     double? ExpectedFloor = null,
-    RunMilestones? Milestones = null);
+    RunMilestones? Milestones = null,
+    double? PRunHazard = null);
 
 internal static class ModelValueText
 {
@@ -46,7 +49,7 @@ internal static class ModelValueText
         {
             return null;
         }
-        double? ev = null, pFight = null, hp = null, pRun = null, expectedFloor = null;
+        double? ev = null, pFight = null, hp = null, pRun = null, expectedFloor = null, pRunHazard = null;
         RunMilestones? milestones = null;
         if (advice.TryGetProperty("estimate", out JsonElement e) && e.ValueKind == JsonValueKind.Object)
         {
@@ -54,6 +57,7 @@ internal static class ModelValueText
             pFight = Num(e, "p_fight");
             hp = Num(e, "hp_loss_mean");
             pRun = Num(e, "p_run");
+            pRunHazard = Num(e, "p_run_hazard");
             expectedFloor = Num(e, "expected_floor");
             if (e.TryGetProperty("milestones", out JsonElement ms) && ms.ValueKind == JsonValueKind.Object &&
                 Num(ms, "act1_boss") is double a1 &&
@@ -65,21 +69,37 @@ internal static class ModelValueText
                 pRun ??= win;
             }
         }
-        return new ModelValue(m.GetString() ?? "", ev, pFight, hp, pRun, expectedFloor, milestones);
+        return new ModelValue(m.GetString() ?? "", ev, pFight, hp, pRun, expectedFloor, milestones, pRunHazard);
     }
 
     private static double? Num(JsonElement o, string name) =>
         o.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
 
+    private static readonly string[] ModelPrefixes =
+        { "fool_", "silent_", "ironclad_", "defect_", "regent_", "necrobinder_", "unified_", "v6_" };
+
     /// <summary>
     /// An AlphaDefect model file as a test install ships it beside the
-    /// advisor (`data/alphadefect/fool_&lt;version&gt;.onnx`, any version, so a
-    /// model swap needs no mod rebuild).
+    /// advisor (`data/alphadefect/&lt;character&gt;_&lt;version&gt;.onnx`, any
+    /// version, so a model swap needs no mod rebuild).
     /// </summary>
-    public static bool IsModelFile(string fileName) =>
-        fileName.StartsWith("fool_", System.StringComparison.OrdinalIgnoreCase) &&
-        fileName.EndsWith(".onnx", System.StringComparison.OrdinalIgnoreCase) &&
-        fileName.Length > "fool_.onnx".Length;
+    public static bool IsModelFile(string fileName)
+    {
+        const string Suffix = ".onnx";
+        if (!fileName.EndsWith(Suffix, System.StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        foreach (string prefix in ModelPrefixes)
+        {
+            if (fileName.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase) &&
+                fileName.Length > prefix.Length + Suffix.Length)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>"alphadefect-fool-v36500" -> "AlphaDefect v36500".</summary>
     public static string ModelName(string model)

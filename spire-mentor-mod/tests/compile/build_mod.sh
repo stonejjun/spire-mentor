@@ -4,7 +4,8 @@
 # bind against EVERY game build present: one DLL ships for all of them.
 #
 # Usage: build_mod.sh <game-version> [--wire]
-#   <game-version>  v0.107.1 | v0.111.0 -- which sts2.dll to compile against
+#   <game-version>  v0.107.1 | v0.111.0 | v0.113.0 | v0.114.0 | v0.115.0 --
+#                   which sts2.dll to compile against
 #   --wire          then run the BridgeServer wire test (tests/wire) on the
 #                   built DLL with that version's oracle libs
 #
@@ -42,8 +43,8 @@ for a in "$@"; do
   esac
 done
 case "$VER" in
-  v0.107.1|v0.111.0|v0.113.0|v0.114.0) ;;
-  *) die "unsupported game version '$VER' (supported: v0.107.1, v0.111.0, v0.113.0, v0.114.0)" ;;
+  v0.107.1|v0.111.0|v0.113.0|v0.114.0|v0.115.0) ;;
+  *) die "unsupported game version '$VER' (supported: v0.107.1, v0.111.0, v0.113.0, v0.114.0, v0.115.0)" ;;
 esac
 
 if [[ -z "${STS2_BINARIES:-}" ]]; then

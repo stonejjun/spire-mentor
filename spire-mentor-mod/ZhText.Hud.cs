@@ -18,6 +18,7 @@ internal static partial class ZhText
         ("Workbench is not reachable — turn the AI coach on (F8): the advisor hosts it. In a dev install, `just workbench` in sts2-pycli starts the Python one.", "无法连接到工作台——请开启 AI 教练（F8）：工作台由顾问提供。开发环境中，在 sts2-pycli 里运行 `just workbench` 可启动 Python 版本。"),
         ("Opened workbench: {0}", "已打开工作台：{0}"),
         ("Could not open the browser. Workbench URL: {0}", "无法打开浏览器。工作台 URL：{0}"),
+        ("Win ", "胜率 "),
         ("Partner go", "队友行动"),
         ("End turn", "结束回合"),
         ("Your AI partner waits for you (your first play, your end turn, or a setup play of yours it wants first): let it play the rest of its turn now (Shift+F6)", "你的 AI 队友在等你（等你先出牌、结束回合，或先打出它需要的铺垫牌）：让它现在打完本回合（Shift+F6）"),

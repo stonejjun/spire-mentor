@@ -78,6 +78,14 @@ Check("engine: older than the line", GameVersionFormat.EngineBuild("v0.107.0", s
 Check("engine: suffix", GameVersionFormat.EngineBuild("v0.113.1-beta", supportedBuilds), null);
 Check("engine: null", GameVersionFormat.EngineBuild(null, supportedBuilds), null);
 
+// The builds this mod reports as supported (SimGameVersion.Supported).
+string[] shipped = GameVersionFormat.SupportedBuilds;
+Check("supported: v0.115.0 listed", shipped.Contains("v0.115.0").ToString(), "True");
+Check("supported: v0.114.0 kept", shipped.Contains("v0.114.0").ToString(), "True");
+Check("supported: v0.115.0 runs on itself", GameVersionFormat.EngineBuild("v0.115.0", shipped), "v0.115.0");
+Check("supported: v0.115.0 hotfix", GameVersionFormat.EngineBuild("v0.115.1", shipped), "v0.115.0");
+Check("supported: next minor", GameVersionFormat.EngineBuild("v0.116.0", shipped), null);
+
 // ChoiceInference: which option the human picked, from a before/after diff.
 // null = skip, ChoiceInference.Unknown (-1) = can't tell (send nothing).
 string P(int? v) => v == null ? "skip" : v.Value.ToString();
@@ -645,6 +653,23 @@ Check("a long band is counted, not listed",
     Check("model file: v36500", ModelValueText.IsModelFile("fool_v36500.onnx").ToString(), "True");
     Check("model file: not another onnx", ModelValueText.IsModelFile("instinct.onnx").ToString(), "False");
     Check("model file: not a bare prefix", ModelValueText.IsModelFile("fool_.onnx").ToString(), "False");
+    foreach (string file in new[]
+    {
+        "silent_v2600.onnx", "fool_v4_v5000.onnx", "Silent_V2600.ONNX", "ironclad_v1.onnx", "defect_v1.onnx",
+        "regent_v1.onnx", "necrobinder_v1.onnx", "unified_v1.onnx", "v6_v1.onnx",
+    })
+    {
+        Check($"model file: {file}", ModelValueText.IsModelFile(file).ToString(), "True");
+    }
+    foreach (string file in new[]
+    {
+        "silent_.onnx", "v6_.onnx", "necrobinder_.onnx", "silent_v2600.onnx.data", "silent_v2600.pt",
+        "silentv2600.onnx", "model_silent_v2600.onnx",
+    })
+    {
+        Check($"model file: rejects {file}", ModelValueText.IsModelFile(file).ToString(), "False");
+    }
+    Check("model value: silent name", ModelValueText.ModelName("alphadefect-silent-v2600"), "AlphaDefect v2600");
     Check("model value: ev line", ModelValueText.EvLine(mvFight), "Expected value +2.31");
     Check("model value: hp line", ModelValueText.HpLine(mvFight), "This fight: −4 HP expected");
     Check("model value: caption", ModelValueText.Caption,
@@ -1533,6 +1558,103 @@ else
 {
     Console.WriteLine("SKIP Windows advisor handle-inheritance tests (requires Windows).");
 }
+
+// The top bar's "Win 76.1%" (TopBarWinRateText).
+Check("win rate: percent", TopBarWinRateText.Percent(0.761), "76.1%");
+Check("win rate: whole", TopBarWinRateText.Percent(1.0), "100.0%");
+Check("win rate: small", TopBarWinRateText.Percent(0.0004), "0.0%");
+Check("win rate: clamped above", TopBarWinRateText.Percent(1.7), "100.0%");
+Check("win rate: clamped below", TopBarWinRateText.Percent(-0.2), "0.0%");
+CultureInfo culture = CultureInfo.CurrentCulture;
+CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+Check("win rate: invariant decimal point", TopBarWinRateText.Percent(0.761), "76.1%");
+CultureInfo.CurrentCulture = culture;
+string Num(double? v) => v?.ToString(CultureInfo.InvariantCulture) ?? "-";
+Check("win rate: null", Num(TopBarWinRateText.Clean(null)), "-");
+Check("win rate: NaN", Num(TopBarWinRateText.Clean(double.NaN)), "-");
+Check("win rate: infinity", Num(TopBarWinRateText.Clean(double.PositiveInfinity)), "-");
+Check("win rate: model before estimate", Num(TopBarWinRateText.Pick(0.7, 0.2)), "0.7");
+Check("win rate: estimate alone", Num(TopBarWinRateText.Pick(null, 0.2)), "0.2");
+Check("win rate: NaN model falls back", Num(TopBarWinRateText.Pick(double.NaN, 0.2)), "0.2");
+Check("win rate: neither", Num(TopBarWinRateText.Pick(null, null)), "-");
+foreach ((double p, string tone, string color) in new[]
+{
+    (1.0, "Good", "#6CE08A"), (0.65, "Good", "#6CE08A"), (0.6499, "Fair", "#D4DC68"), (0.45, "Fair", "#D4DC68"),
+    (0.4499, "Warn", "#F0A848"), (0.25, "Warn", "#F0A848"), (0.2499, "Bad", "#F06458"), (0.0, "Bad", "#F06458"),
+})
+{
+    Check($"win rate: tone {Num(p)}", TopBarWinRateText.Tone(p).ToString(), tone);
+    Check($"win rate: colour {Num(p)}", TopBarWinRateText.ToneColor(TopBarWinRateText.Tone(p)), color);
+}
+
+// Both estimates: the milestone head's and the per-floor hazard product's.
+string Line(double? p, double? h) =>
+    string.Concat(TopBarWinRateText.Segments("Win ", p, h).Select(s => s.Text));
+string Tones(double? p, double? h) =>
+    string.Join(",", TopBarWinRateText.Segments("Win ", p, h).Select(s => s.Tone?.ToString() ?? "ivory"));
+Check("win rate line: both", Line(0.761, 0.748), "Win 76.1% (H 74.8%)");
+Check("win rate line: each number has its own tone", Tones(0.761, 0.31), "ivory,Good,ivory,Warn,ivory");
+Check("win rate line: direct alone", Line(0.761, null), "Win 76.1%");
+Check("win rate line: direct alone tones", Tones(0.761, null), "ivory,Good");
+Check("win rate line: hazard alone", Line(null, 0.748), "Win H 74.8%");
+Check("win rate line: hazard alone tones", Tones(null, 0.2), "ivory,Bad");
+Check("win rate line: neither", Line(null, null), "");
+Check("win rate line: NaN hazard left out", Line(0.761, double.NaN), "Win 76.1%");
+Check("win rate line: NaN direct left out", Line(double.NaN, 0.748), "Win H 74.8%");
+Check("win rate line: both clamped", Line(1.2, -0.1), "Win 100.0% (H 0.0%)");
+Check("win rate line: fits its labels",
+    (TopBarWinRateText.Segments("Win ", 0.5, 0.5).Count <= TopBarWinRateText.MaxSegments).ToString(), "True");
+
+ModelValue? Answer(string estimate) => ModelValueText.Parse(System.Text.Json.JsonDocument.Parse(
+    "{\"model\":\"alphadefect-silent-v2600\",\"estimate\":" + estimate + "}").RootElement);
+Check("p_run_hazard: parsed beside p_run",
+    Line(Answer("{\"p_run\":0.761,\"p_run_hazard\":0.748}")!.PRun, Answer("{\"p_run\":0.761,\"p_run_hazard\":0.748}")!.PRunHazard),
+    "Win 76.1% (H 74.8%)");
+Check("p_run_hazard: absent", Num(Answer("{\"p_run\":0.761}")!.PRunHazard), "-");
+Check("p_run_hazard: null", Num(Answer("{\"p_run\":0.761,\"p_run_hazard\":null}")!.PRunHazard), "-");
+Check("p_run_hazard: alone", Num(Answer("{\"p_run\":null,\"p_run_hazard\":0.5}")!.PRunHazard), "0.5");
+
+var pair = new TopBarWinRate();
+pair.Offer(0.5, 0.4);
+Check("win rate pair: nothing outside a run", pair.Any.ToString(), "False");
+pair.Observe(1, "SEED");
+pair.Offer(0.761, 0.748);
+pair.Offer(null, null);
+Check("win rate pair: kept through advice without numbers", Line(pair.PRun, pair.PRunHazard), "Win 76.1% (H 74.8%)");
+pair.Offer(0.6);
+Check("win rate pair: an old hazard never sits by a new number", Line(pair.PRun, pair.PRunHazard), "Win 60.0%");
+pair.Offer(null, 0.3);
+Check("win rate pair: hazard alone replaces", Line(pair.PRun, pair.PRunHazard), "Win H 30.0%");
+Check("win rate pair: hazard alone is shown", pair.Any.ToString(), "True");
+pair.Observe(2, "SEED");
+Check("win rate pair: a new run resets both", pair.Any.ToString(), "False");
+
+var winRate = new TopBarWinRate();
+winRate.Offer(0.5);
+Check("win rate: nothing outside a run", Num(winRate.PRun), "-");
+winRate.Observe(1, "SEED");
+Check("win rate: hidden until the first number", Num(winRate.PRun), "-");
+winRate.Offer(0.761);
+winRate.Offer(null);
+winRate.Offer(double.NaN);
+winRate.Observe(1, "SEED");
+Check("win rate: kept through advice without one", Num(winRate.PRun), "0.761");
+winRate.Observe(1, null);
+winRate.Observe(1, "");
+winRate.Observe(1, "SEED");
+Check("win rate: an unreadable seed changes nothing", Num(winRate.PRun), "0.761");
+winRate.Offer(1.4);
+Check("win rate: clamped when taken", Num(winRate.PRun), "1");
+winRate.Observe(1, "OTHER");
+Check("win rate: a new seed resets", Num(winRate.PRun), "-");
+winRate.Offer(0.3);
+winRate.Observe(2, "OTHER");
+Check("win rate: a new run node resets", Num(winRate.PRun), "-");
+winRate.Offer(0.4);
+winRate.Observe(null, null);
+Check("win rate: no run resets", Num(winRate.PRun), "-");
+winRate.Observe(2, "OTHER");
+Check("win rate: stays reset on return", Num(winRate.PRun), "-");
 
 Console.WriteLine(failures == 0
     ? $"ModUnitTests: OK ({checks} checks)"

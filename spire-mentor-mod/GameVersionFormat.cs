@@ -12,6 +12,10 @@ internal static class GameVersionFormat
     /// </summary>
     public const string Default = "v0.107.1";
 
+    /// <summary>The game builds this DLL is checked against
+    /// (SimGameVersion.Supported; tests/compile/build_mod.sh builds each).</summary>
+    public static readonly string[] SupportedBuilds = { "v0.107.1", "v0.111.0", "v0.113.0", "v0.114.0", "v0.115.0" };
+
     /// <summary>
     /// <c>ReleaseInfo.Version</c> (release_info.json <c>"version"</c>, e.g.
     /// <c>"v0.111.0"</c>) in the wire form: a lowercase <c>v</c> and three
