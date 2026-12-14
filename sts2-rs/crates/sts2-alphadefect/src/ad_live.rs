@@ -7,6 +7,9 @@
 //!   a proven move stands, the search is a value judgement.
 //! - The panel marks it apart from the proven rules: the note says
 //!   "AD search", `advice.search` holds the root's Q values and visits.
+//! - On by default for the Fool, off for a character played by its policy
+//!   alone ([`Seat::policy_only`], the Silent): `STS2_AD_SEARCH=on` turns it
+//!   on there.
 //! - `STS2_AD_SEARCH=off` turns it off; `STS2_AD_SEARCH_SIMS` sets the
 //!   simulations (default 32); `STS2_AD_SEARCH_ROOMS=all` searches every
 //!   fight (default Boss and Elite, as measured);
@@ -32,6 +35,7 @@ use crate::ad_search::{self, Cfg, FightCtx};
 use crate::backend::Read;
 use crate::model::Model;
 use crate::rules35::{crown, name_steps, step_of};
+use crate::seat::Seat;
 
 /// The rule 1b check's budget ([`crate::backend::hold_pick`]).
 pub const HOLD_BUDGET_MS: f64 = 300.0;
@@ -45,11 +49,22 @@ pub struct Live {
 }
 
 impl Live {
+    /// `seat`'s switches in the process environment.
     #[must_use]
-    pub fn from_env() -> Self {
-        let var = |k: &str| std::env::var(k).ok();
+    pub fn from_env(seat: Seat) -> Self {
+        Self::of(seat, &crate::backend::process_env)
+    }
+
+    /// [`Self::from_env`] under the environment `var`.
+    #[must_use]
+    pub fn of(seat: Seat, var: crate::backend::Env<'_>) -> Self {
+        let asked = var("STS2_AD_SEARCH");
         Self {
-            on: var("STS2_AD_SEARCH").is_none_or(|v| v != "off" && v != "0"),
+            on: if seat.policy_only() {
+                asked.is_some_and(|v| v == "on" || v == "1")
+            } else {
+                asked.is_none_or(|v| v != "off" && v != "0")
+            },
             all_rooms: var("STS2_AD_SEARCH_ROOMS").is_some_and(|v| v == "all"),
             cfg: Cfg {
                 sims: var("STS2_AD_SEARCH_SIMS")
@@ -106,6 +121,7 @@ pub fn apply(
     advice: &mut Value,
     timing: &mut Value,
     model: &Model,
+    seat: Seat,
     host: &Host,
     rm: &RunManager,
     state: &Value,
@@ -115,7 +131,7 @@ pub fn apply(
     names: &Names,
     hold: Option<&[crate::draw_first::Taken]>,
 ) {
-    let live = Live::from_env();
+    let live = Live::from_env(seat);
     if !live.on || settled(advice) {
         return;
     }

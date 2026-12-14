@@ -100,8 +100,10 @@ struct Args {
     /// With --replay: no live coach.
     #[arg(long)]
     no_coach: bool,
-    /// The AlphaDefect Fool model (`.onnx`), for a build that links the
-    /// AlphaDefect brain (default: data/alphadefect/ under the data root).
+    /// The AlphaDefect model (`silent_*.onnx` plays the Silent, `fool_*.onnx`
+    /// the Fool, any other name both), for a build that links the AlphaDefect
+    /// brain (default: each character's in data/alphadefect/ under the data
+    /// root).
     #[arg(long)]
     alphadefect_model: Option<PathBuf>,
     /// Run the packaged binary's self-check (no game needed) and exit.

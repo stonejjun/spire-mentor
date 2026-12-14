@@ -355,6 +355,12 @@ pub struct SurvivalRead {
     pub milestones: [f64; 4],
     /// Expected final floor (`sum_{k=0..54} k * p_k + 48.0 * p_55`).
     pub expected_floor: f64,
+    /// The clear bin's share of the floor distribution: the run's win
+    /// probability as the floors tell it, beside `milestones[3]`. On a
+    /// `survival_mode = "hazard"` model it is the product of the survival
+    /// rates of the floors still ahead (the export writes the bins as that
+    /// decode's log probabilities).
+    pub p_clear: f64,
 }
 
 /// Number of milestone logits in `surv` (Act 1 boss, Act 2 boss, Act 3 boss 1, win).
@@ -427,6 +433,7 @@ impl Output {
         Some(SurvivalRead {
             milestones,
             expected_floor,
+            p_clear: exps[SURV_BINS - 1] / z,
         })
     }
 }
@@ -1494,6 +1501,9 @@ mod dedup_tests {
         assert!((read.milestones[2] - 0.5).abs() < 1e-6);
         assert!(read.milestones[0] > read.milestones[1] && read.milestones[1] > read.milestones[2]);
         assert!((read.expected_floor - 39.0).abs() < 1e-3);
+        // The clear bin's half, not the win milestone.
+        assert!((read.p_clear - 0.5).abs() < 1e-6);
+        assert!((read.milestones[3] - 0.268_941).abs() < 1e-5);
     }
 
     #[test]
@@ -1580,6 +1590,23 @@ mod dedup_tests {
         f.xc.clear();
         assert_eq!(prepare(&f, v3).unwrap().0.extra.len(), 1);
         assert!(prepare(&f, all).err().unwrap().contains("tactical block"));
+    }
+
+    /// The Silent's model as tract loads it: merged candidates and both
+    /// calculators. `STS2_SILENT_MODEL` names the file.
+    #[test]
+    fn the_silents_model_reads_both_calculators() {
+        let Some(path) = std::env::var_os("STS2_SILENT_MODEL") else {
+            eprintln!("skipped: STS2_SILENT_MODEL is not set");
+            return;
+        };
+        let (_, sig) = tract_plan(Path::new(&path)).expect("the model loads");
+        let want = Signature {
+            dedup: true,
+            domain_calc: true,
+            tactical_calc: true,
+        };
+        assert_eq!(sig, want);
     }
 
     /// ONNX Runtime given up mid-run: tract reads the same file the same way.

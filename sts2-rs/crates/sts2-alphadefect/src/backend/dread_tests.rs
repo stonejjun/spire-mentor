@@ -46,7 +46,7 @@ fn board(mode: Option<&str>, dominion: Option<&str>, room: &str, enemy: &str, ne
 /// [`AlphaDefect::combat_with`] builds them.
 fn live_root(board: &Value) -> (RunManager, Host, Frame) {
     sts2_advisor::serve::install_engine();
-    let (mut rm, _) = graft::graft_run(board, FOOL_EXTERNAL_GAME_VERSION).expect("a graft");
+    let (mut rm, _) = graft::graft_run(board, "v0.114.0").expect("a graft");
     configure(&mut rm);
     let (mut fight, _, _) =
         combat_fight_remapped(board, &RecommendConfig::default(), None).expect("a fight");

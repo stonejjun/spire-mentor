@@ -1,5 +1,5 @@
-//! AlphaDefect's Fool model (game v0.114.0; its version is
-//! [`backend::MODEL_VERSION`]) as an Instinct brain for SimAdvisor
+//! AlphaDefect's models of the Fool (game v0.114.0 and v0.115.0) and the
+//! Silent (v0.115.0) as an Instinct brain for SimAdvisor
 //! ([`backend::AlphaDefect`]), and the factory the AlphaDefect SimAdvisor
 //! binary registers ([`factory`]).
 //!
@@ -14,12 +14,16 @@
 //! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 16
 //! ```
 //!
-//! The model is looked up at [`backend::MODEL_RELPATH`]
-//! (`data/alphadefect/fool_<version>.onnx`) under the data root
-//! (`--alphadefect-model PATH` overrides). The binary is a drop-in
+//! The models are looked up under the data root, in `data/alphadefect/`
+//! ([`seat::find`]): `fool_<version>.onnx` plays the Fool,
+//! `silent_<version>.onnx` the Silent (`--alphadefect-model PATH` is used in
+//! their place, for the character its name says). The binary is a drop-in
 //! `SimAdvisor`: the same command line, plus the brain.
 //!
-//! Fight search: the AD search ([`ad_live`]) by default; with
+//! The Silent is played by the policy alone: no combat rule and no search
+//! unless the environment turns one on ([`seat::Seat::policy_only`]).
+//!
+//! The Fool's fight search: the AD search ([`ad_live`]) by default; with
 //! `STS2_FIGHT_NET=PATH` (an `FNN1`/`FNN2`/`FNN3` fight net) the segment
 //! search on that net in its place ([`seg_live`]: `STS2_SEG_MARGIN`,
 //! `STS2_SEG_LCB_BETA`, `STS2_SEG_HP_WEIGHT`, `STS2_SEG_FRONT`, ...).
@@ -52,6 +56,7 @@ pub mod rule_overblock;
 pub mod rule_veto;
 pub mod rules;
 pub mod rules35;
+pub mod seat;
 pub mod seg_live;
 pub mod segment;
 pub mod snapshot;
@@ -88,14 +93,21 @@ pub fn factory(
             Some(Arc::new(b))
         }
         None => {
-            let path =
-                explicit.map_or_else(|| root.join(backend::MODEL_RELPATH), Path::to_path_buf);
+            let place = explicit.map_or_else(
+                || {
+                    format!(
+                        "fool_*.onnx or silent_*.onnx in {}",
+                        root.join(seat::MODEL_DIR).display()
+                    )
+                },
+                |p| p.display().to_string(),
+            );
             log(
                 LogLevel::Warning,
                 "realgame_alphadefect",
                 &format!(
-                    "no AlphaDefect model at {}: the Fool on v0.114.0 gets the search",
-                    path.display()
+                    "no AlphaDefect model ({place}): the Fool from v0.114.0 on and the Silent \
+                     on v0.115.0 get the search"
                 ),
             );
             None

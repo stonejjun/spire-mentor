@@ -145,6 +145,14 @@ pub struct Cfg {
     pub energy_always: bool,
 }
 
+impl Cfg {
+    /// Whether any rule runs (the swaps are rule 2's).
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.lethal || self.draw_first || self.reorder || self.next_lethal
+    }
+}
+
 impl Default for Cfg {
     fn default() -> Self {
         Self {

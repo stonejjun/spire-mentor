@@ -21,12 +21,19 @@ fn model_path() -> Option<PathBuf> {
 }
 
 #[test]
-fn it_plays_the_fool_on_v0_114_only() {
-    let b = AlphaDefect::new(PathBuf::from("/nonexistent.onnx"));
-    let fool = json!({"run_state": {"character": "FOOL"}, "game_version": "v0.114.0"});
-    assert!(b.plays(&fool));
-    assert!(!b.plays(&json!({"run_state": {"character": "FOOL"}, "game_version": "v0.113.0"})));
-    assert!(!b.plays(&json!({"run_state": {"character": "IRONCLAD"}, "game_version": "v0.114.0"})));
+fn it_plays_the_characters_and_builds_of_its_model() {
+    let b = AlphaDefect::new(PathBuf::from("/nonexistent/fool_v1.onnx"));
+    let run = |c: &str, v: &str| json!({"run_state": {"character": c}, "game_version": v});
+    assert!(b.plays(&run("FOOL", "v0.114.0")));
+    assert!(b.plays(&run("FOOL", "v0.115.0")));
+    assert!(!b.plays(&run("FOOL", "v0.113.0")));
+    assert!(!b.plays(&run("SILENT", "v0.115.0")), "a Fool model");
+    assert!(!b.plays(&run("IRONCLAD", "v0.114.0")));
+    // A file named for no character plays both.
+    let any = AlphaDefect::new(PathBuf::from("/nonexistent.onnx"));
+    assert!(any.plays(&run("FOOL", "v0.114.0")));
+    assert!(any.plays(&run("SILENT", "v0.115.0")));
+    assert!(!any.plays(&run("SILENT", "v0.114.0")), "not its build");
     // No model: no capability row, and Instinct says why.
     assert!(b.capabilities(&mut Vec::new()).is_empty());
     let adv = InstinctAdvisor::new(PathBuf::from("/nonexistent.e2ew"))
@@ -60,11 +67,14 @@ fn the_model_reads_a_host_frame() {
         "{}",
         out.value
     );
-    // The brain advertises its build once the model loads.
+    // The brain advertises its builds once the model loads.
     let b = AlphaDefect::new(path);
     assert_eq!(
         b.capabilities(&mut Vec::new()),
-        vec![json!({"character": "Fool", "game_version": "v0.114.0"})]
+        vec![
+            json!({"character": "Fool", "game_version": "v0.114.0"}),
+            json!({"character": "Fool", "game_version": "v0.115.0"}),
+        ]
     );
 }
 

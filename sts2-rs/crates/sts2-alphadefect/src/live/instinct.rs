@@ -3,7 +3,7 @@
 //! The frame is the C# encoder's own, built from the game's objects, so the
 //! policy, the value, the fight and the survival heads read the real
 //! position; nothing here rebuilds anything. The estimate the HUD shows
-//! (`v_pub`, `p_run`, `expected_floor`, `milestones`, `p_fight`) comes from
+//! (`v_pub`, `p_run`, `p_run_hazard`, `expected_floor`, `milestones`, `p_fight`) comes from
 //! this read.
 
 use std::time::Instant;
@@ -115,6 +115,7 @@ pub fn estimate(out: &Output, kind: i64, fight: bool, board: Option<&Value>) -> 
     match out.survival() {
         Some(s) => {
             e.insert("p_run".into(), r4(s.milestones[3]));
+            e.insert("p_run_hazard".into(), r4(s.p_clear));
             e.insert("expected_floor".into(), json!((s.expected_floor * 10.0).round() / 10.0));
             e.insert(
                 "milestones".into(),
@@ -126,6 +127,7 @@ pub fn estimate(out: &Output, kind: i64, fight: bool, board: Option<&Value>) -> 
         }
         None => {
             e.insert("p_run".into(), Value::Null);
+            e.insert("p_run_hazard".into(), Value::Null);
         }
     }
     let run = board.and_then(|b| b.get("run_state"));

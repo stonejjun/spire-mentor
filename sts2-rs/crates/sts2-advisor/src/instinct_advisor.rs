@@ -41,6 +41,9 @@ pub const FOOL_GAME_VERSION: &str = "v0.113.0";
 /// The build an [`ExternalBrain`] plays the Fool on (AlphaDefect's Fool
 /// model): a Fool run on it is rebuilt on its own rules.
 pub const FOOL_EXTERNAL_GAME_VERSION: &str = "v0.114.0";
+/// The newest build an [`ExternalBrain`] plays (AlphaDefect's Silent model,
+/// and its Fool's): any run on it is rebuilt on its own rules.
+pub const EXTERNAL_GAME_VERSION: &str = "v0.115.0";
 
 /// Another end-to-end brain answering Instinct's requests for the runs it
 /// plays (`InstinctAdvisor::with_external`): a backend that does not live in
@@ -116,7 +119,8 @@ impl From<GraftError> for InstinctError {
 }
 
 /// The build a live run is rebuilt on: the one the game is playing when
-/// Instinct plays it, else the training build (`engine_game_version`).
+/// Instinct or an [`ExternalBrain`] plays it, else the training build
+/// (`engine_game_version`).
 #[must_use]
 pub fn engine_game_version(state: &Value) -> &'static str {
     match crate::headless::game_version(state) {
@@ -124,6 +128,9 @@ pub fn engine_game_version(state: &Value) -> &'static str {
             let v = v.unwrap_or("v0.107.1");
             if v == FOOL_EXTERNAL_GAME_VERSION && is_fool(state) {
                 return FOOL_EXTERNAL_GAME_VERSION;
+            }
+            if v == EXTERNAL_GAME_VERSION {
+                return EXTERNAL_GAME_VERSION;
             }
             INSTINCT_GAME_VERSIONS
                 .into_iter()
@@ -1095,6 +1102,15 @@ mod tests {
         );
         let silent_114 = json!({"run_state": {"character": "SILENT"}, "game_version": "v0.114.0"});
         assert_eq!(engine_game_version(&silent_114), INSTINCT_GAME_VERSION);
+        // The newest build, whoever plays it, a hotfix as its base; Instinct's
+        // own nets stay off it.
+        for character in ["SILENT", "FOOL"] {
+            for build in ["v0.115.0", "v0.115.2"] {
+                let run = json!({"run_state": {"character": character}, "game_version": build});
+                assert_eq!(engine_game_version(&run), "v0.115.0", "{character} {build}");
+                assert!(InstinctAdvisor::eligibility(&run).is_some());
+            }
+        }
     }
 
     #[test]

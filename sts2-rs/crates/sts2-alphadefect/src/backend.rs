@@ -1,8 +1,9 @@
-//! [`AlphaDefect`]: AlphaDefect's Fool model as an Instinct brain
-//! ([`ExternalBrain`]) for the Fool on game v0.114.0.
+//! [`AlphaDefect`]: AlphaDefect's models as an Instinct brain
+//! ([`ExternalBrain`]): the Fool on game v0.114.0 and v0.115.0, the Silent
+//! on v0.115.0, each by the model of its character ([`crate::seat`]).
 //!
 //! Each request rebuilds the run behind the screen (`graft::graft_run`, on
-//! v0.114.0's rules), turns on the AlphaDefect host's engine flags
+//! the rules of the build the game reports), turns on the AlphaDefect host's engine flags
 //! ([`fool_alphadefect_adapter::configure`]), and lets the run's
 //! [`Host`] advance and encode the decision exactly as in AlphaDefect's
 //! training runs. The model's policy over the host's candidates is a
@@ -26,7 +27,7 @@ use sts2_advisor::graft::{self, GraftError};
 use sts2_advisor::i18n::{tr, trf};
 use sts2_advisor::instinct::{self, combat_form, Pick};
 use sts2_advisor::instinct_advisor::{
-    screen_event, Context, ExternalBrain, InstinctError, FOOL_EXTERNAL_GAME_VERSION,
+    screen_event, Context, ExternalBrain, InstinctError,
 };
 use sts2_advisor::instinct_screens::{self as screens, CardKey, Evaluator};
 use sts2_advisor::py::{self, get, truthy};
@@ -36,26 +37,26 @@ use sts2_core::GameVersion;
 
 use crate::model::{Model, Output};
 use crate::roster::Roster;
+use crate::seat::{self, ModelFile, Seat};
 
-/// The model's version: the one place a model swap changes (the file name,
-/// `advice.model` and the note follow it).
+/// The Fool's model's version: the one place its swap changes (the file
+/// looked for first follows it).
 macro_rules! model_version {
     () => {
         "v4_v5000"
     };
 }
-/// The model's version label (`v36500`).
+/// The Fool's model's version label (`v36500`).
 pub const MODEL_VERSION: &str = model_version!();
 /// The model reads the route summary on its frames (the map's routes from
 /// each reachable node, `Tok::RouteSummary`): `run10_v4a`, behind
-/// `v4_v5000`, was trained with `route_summary: true`. Follows the model.
+/// `v4_v5000`, was trained with `route_summary: true`, and so was the
+/// Silent's `v2600`. Follows the models.
 pub const MODEL_ROUTE_SUMMARY: bool = true;
-/// The model, relative to the data root.
+/// The Fool's model, relative to the data root.
 pub const MODEL_RELPATH: &str = concat!("data/alphadefect/fool_", model_version!(), ".onnx");
-/// The model's name on the wire (`advice.model`).
+/// That model's name on the wire (`advice.model`, [`ModelFile::wire_name`]).
 pub const MODEL_NAME: &str = concat!("alphadefect-fool-", model_version!());
-/// The note's brain tag.
-const NOTE_TAG: &str = concat!("AlphaDefect ", model_version!(), " (no search)");
 /// The Instinct note prefix the shared screen shaping writes.
 const INSTINCT_TAG: &str = "Instinct (e2e net, no search)";
 
@@ -92,6 +93,9 @@ struct RunTrack {
     /// The picks the brain planned for the open in-fight select, for the
     /// mod's asks after a pick (`selected_count`).
     select_plan: Option<SelectPlan>,
+    /// The run's last estimate, for an answer with no read of its own whose
+    /// position does not read either ([`AlphaDefect::unread_estimate`]).
+    estimate: Option<Value>,
 }
 
 impl Default for RunTrack {
@@ -109,6 +113,7 @@ impl Default for RunTrack {
             removal_screen: None,
             fight: None,
             select_plan: None,
+            estimate: None,
         }
     }
 }
@@ -143,6 +148,9 @@ struct SelectPlan {
     floor: i64,
     picks: Vec<Ident>,
     head: String,
+    /// The estimate of the select's first read: the later picks of the same
+    /// set read nothing again.
+    estimate: Value,
 }
 
 /// `(floor, deck size, gold)` of a request.
@@ -417,26 +425,135 @@ impl RunTrack {
     }
 }
 
-/// AlphaDefect's Fool model as an Instinct brain.
-pub struct AlphaDefect {
-    path: PathBuf,
-    /// Per-option lookahead on the screens (one step, then the value head).
-    lookahead: bool,
+/// One model file, loaded on first use.
+struct Entry {
+    file: ModelFile,
     slot: Mutex<Slot>,
-    run: Mutex<RunTrack>,
-    /// The last request's first read and pick (diagnostics, the fidelity check).
-    last: Mutex<Option<(Pick, Read)>>,
-    /// Record the candidates' [`candidate_key`]s on each read.
-    keyed: bool,
     /// The frame lane for the model (opened on first use from the manifest
     /// beside it; `Err` when there is none or the lane cannot serve it).
     lane: std::sync::OnceLock<Result<crate::live::Lane, String>>,
 }
 
+impl Entry {
+    fn new(file: ModelFile) -> Self {
+        Self {
+            file,
+            slot: Mutex::new(Slot::default()),
+            lane: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The model, loading it on first use.
+    fn model(&self, log: &mut Vec<(&'static str, String)>) -> Result<Arc<Model>, String> {
+        let mut s = lock(&self.slot);
+        if !s.loaded {
+            s.loaded = true;
+            let t0 = Instant::now();
+            match Model::load_preferred(&self.file.path) {
+                Ok((m, note)) => {
+                    if let Some(note) = note {
+                        log.push(("warning", format!("alphadefect: {note}")));
+                    }
+                    log.push((
+                        "info",
+                        format!(
+                            "alphadefect: loaded {} on {} ({:.1}s)",
+                            self.file.path.display(),
+                            m.backend(),
+                            t0.elapsed().as_secs_f64()
+                        ),
+                    ));
+                    s.model = Some(Arc::new(m));
+                }
+                Err(e) => {
+                    let error = trf("AlphaDefect model failed to load: {e}", &[("e", &e)]);
+                    log.push(("warning", format!("alphadefect: {error}")));
+                    s.error = Some(error);
+                }
+            }
+        }
+        s.model
+            .clone()
+            .ok_or_else(|| s.error.clone().unwrap_or_default())
+    }
+
+    /// The frame lane, opened on first use from the manifest beside the
+    /// model. The kit's frame has no tactical block, so a model that reads
+    /// one is answered from the rebuild.
+    fn lane(&self) -> Result<&crate::live::Lane, &str> {
+        self.lane
+            .get_or_init(|| {
+                let lane = crate::live::Lane::open(&self.file.path)?;
+                if self.model(&mut Vec::new())?.tactical_calc() {
+                    return Err(
+                        "the model reads the tactical block, which the kit's frame lacks".into(),
+                    );
+                }
+                Ok(lane)
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+}
+
+/// Who answers a request: the run's model, its character and its build.
+struct Serving<'a> {
+    entry: &'a Entry,
+    model: Arc<Model>,
+    seat: Seat,
+    build: GameVersion,
+    /// The note's brain tag.
+    note_tag: String,
+}
+
+impl<'a> Serving<'a> {
+    fn new(entry: &'a Entry, model: Arc<Model>, state: &Value) -> Self {
+        let seat = Seat::of(state).unwrap_or(Seat::Fool);
+        let how = if seat::pure_policy(seat, &process_env) {
+            "policy only"
+        } else {
+            "no search"
+        };
+        Self {
+            entry,
+            model,
+            seat,
+            build: seat.build_of(state),
+            note_tag: format!("AlphaDefect {} ({how})", entry.file.version),
+        }
+    }
+
+    /// The run behind `state`, rebuilt on its own build.
+    fn graft(&self, state: &Value) -> Result<RunManager, GraftError> {
+        graft_on(self.build, state)
+    }
+}
+
+/// The run behind `state`, rebuilt on `build`'s rules.
+fn graft_on(build: GameVersion, state: &Value) -> Result<RunManager, GraftError> {
+    graft::graft_run(state, build.as_str()).map(|(rm, _notes)| rm)
+}
+
+/// AlphaDefect's models as an Instinct brain.
+pub struct AlphaDefect {
+    /// The models, at most one for a character (never empty).
+    models: Vec<Entry>,
+    /// Per-option lookahead on the screens (one step, then the value head).
+    lookahead: bool,
+    run: Mutex<RunTrack>,
+    /// The last request's first read and pick (diagnostics, the fidelity check).
+    last: Mutex<Option<(Pick, Read)>>,
+    /// Record the candidates' [`candidate_key`]s on each read.
+    keyed: bool,
+}
+
 impl std::fmt::Debug for AlphaDefect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AlphaDefect")
-            .field("path", &self.path)
+            .field(
+                "models",
+                &self.models.iter().map(|e| &e.file.path).collect::<Vec<_>>(),
+            )
             .field("lookahead", &self.lookahead)
             .finish_non_exhaustive()
     }
@@ -448,15 +565,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn unavailable(m: impl Into<String>) -> InstinctError {
     InstinctError::Unavailable(m.into())
-}
-
-/// The board's character is the Fool.
-fn is_fool(state: &Value) -> bool {
-    let c = get(get(state, "run_state"), "character");
-    sts2_advisor::headless::character_display_name(c)
-        .map_or_else(|| py::str_of(c), str::to_string)
-        .trim()
-        .eq_ignore_ascii_case("fool")
 }
 
 /// The decision type the shared note names, from the host's decision kind.
@@ -871,12 +979,14 @@ fn rank_order(probs: &[f64]) -> Vec<usize> {
 }
 
 /// The estimate block: the value head, optional v4 survival head (run win
-/// probability, expected final floor, milestone probabilities), and in a fight
-/// the combat head.
+/// probability by the win milestone, `p_run`, and by the floor distribution,
+/// `p_run_hazard`; expected final floor, milestone probabilities), and in a
+/// fight the combat head.
 fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
     let mut e = Map::new();
     if let Some(surv) = read.out.survival() {
         e.insert("p_run".into(), r4(surv.milestones[3]));
+        e.insert("p_run_hazard".into(), r4(surv.p_clear));
         e.insert(
             "expected_floor".into(),
             json!(py::round(surv.expected_floor, 1)),
@@ -893,10 +1003,13 @@ fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
     } else {
         // v3 models have no survival head: left null rather than invented.
         e.insert("p_run".into(), Value::Null);
+        e.insert("p_run_hazard".into(), Value::Null);
     }
     // The value head reads an out-of-fight deck select on its own scale (the
     // reference host's frames there read -2 to -14 between screens at +2 to
-    // +3): no expected value there, rather than a misleading one.
+    // +3): no expected value there, rather than a misleading one (`v_pub`
+    // keeps the raw read, as on the frame lane).
+    e.insert("v_pub".into(), r4(f64::from(read.out.value)));
     if !in_fight && read.kind == "CardSelect" {
         e.insert("ev".into(), Value::Null);
     } else {
@@ -914,26 +1027,30 @@ fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
             json!(py::round(frac * max_hp as f64, 1)),
         );
     } else {
+        // The combat head is trained in fights only.
         e.insert("p_fight".into(), Value::Null);
+        e.insert("hp_loss_mean".into(), Value::Null);
     }
     e.insert("hp_loss".into(), Value::Null);
     Value::Object(e)
 }
 
-/// Tag an Instinct-shaped answer as this model's.
-fn tag(mut advice: Value, read: Option<&Read>, state: &Value, in_fight: bool) -> Value {
+/// Tag an Instinct-shaped answer as this model's, with the position's
+/// `estimate`.
+fn tag(s: &Serving<'_>, mut advice: Value, estimate: Option<Value>) -> Value {
+    let note_tag = s.note_tag.as_str();
     if let Some(note) = advice.get("note").and_then(Value::as_str) {
         let note = match note.strip_prefix(INSTINCT_TAG) {
-            Some(rest) => format!("{NOTE_TAG}{rest}"),
-            None if note.starts_with(NOTE_TAG) => note.to_string(),
-            None => format!("{note} · {NOTE_TAG}"),
+            Some(rest) => format!("{note_tag}{rest}"),
+            None if note.starts_with(note_tag) => note.to_string(),
+            None => format!("{note} · {note_tag}"),
         };
         advice["note"] = json!(note);
     }
     advice["brain"] = json!("instinct");
-    advice["model"] = json!(MODEL_NAME);
-    if let Some(read) = read {
-        advice["estimate"] = estimate(read, state, in_fight);
+    advice["model"] = json!(s.entry.file.wire_name(s.seat));
+    if let Some(e) = estimate {
+        advice["estimate"] = e;
     }
     advice
 }
@@ -942,14 +1059,18 @@ impl AlphaDefect {
     /// The brain over the model at `path` (loaded on first use).
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
+        Self::over(vec![ModelFile::new(path)])
+    }
+
+    /// The brain over `files` (at least one), each answering the character
+    /// it plays.
+    fn over(files: Vec<ModelFile>) -> Self {
         Self {
-            path,
+            models: files.into_iter().map(Entry::new).collect(),
             lookahead: std::env::var("STS2_ALPHADEFECT_LOOKAHEAD").map_or(true, |v| v != "0"),
-            slot: Mutex::new(Slot::default()),
             run: Mutex::new(RunTrack::default()),
             last: Mutex::new(None),
             keyed: false,
-            lane: std::sync::OnceLock::new(),
         }
     }
 
@@ -967,50 +1088,41 @@ impl AlphaDefect {
         self
     }
 
-    /// The brain for a SimAdvisor: the command line's model, else
-    /// [`MODEL_RELPATH`] under the data root; `None` when there is no file.
+    /// The brain for a SimAdvisor: the command line's model, else each
+    /// character's under the data root ([`seat::find`]); `None` when there
+    /// is no file.
     #[must_use]
     pub fn for_data_root(root: &Path, explicit: Option<&Path>) -> Option<Self> {
-        let path = explicit.map_or_else(|| root.join(MODEL_RELPATH), Path::to_path_buf);
-        path.is_file().then(|| Self::new(path))
+        let files = seat::find(root, explicit);
+        (!files.is_empty()).then(|| Self::over(files))
     }
 
-    /// The model, loading it on first use.
+    /// The first model (a brain over one file's: its model), loading it on
+    /// first use.
     ///
     /// # Errors
     ///
     /// Why it did not load.
     pub fn model(&self, log: &mut Vec<(&'static str, String)>) -> Result<Arc<Model>, String> {
-        let mut s = lock(&self.slot);
-        if !s.loaded {
-            s.loaded = true;
-            let t0 = Instant::now();
-            match Model::load_preferred(&self.path) {
-                Ok((m, note)) => {
-                    if let Some(note) = note {
-                        log.push(("warning", format!("alphadefect: {note}")));
-                    }
-                    log.push((
-                        "info",
-                        format!(
-                            "alphadefect: loaded {} on {} ({:.1}s)",
-                            self.path.display(),
-                            m.backend(),
-                            t0.elapsed().as_secs_f64()
-                        ),
-                    ));
-                    s.model = Some(Arc::new(m));
-                }
-                Err(e) => {
-                    let error = trf("AlphaDefect model failed to load: {e}", &[("e", &e)]);
-                    log.push(("warning", format!("alphadefect: {error}")));
-                    s.error = Some(error);
-                }
-            }
-        }
-        s.model
-            .clone()
-            .ok_or_else(|| s.error.clone().unwrap_or_default())
+        self.models[0].model(log)
+    }
+
+    /// The model file that plays `seat`.
+    fn entry_of(&self, seat: Seat) -> Option<&Entry> {
+        self.models.iter().find(|e| e.file.plays(seat))
+    }
+
+    /// Who answers `state` (a state no model [`plays`](ExternalBrain::plays)
+    /// is read by the first one, as the diagnostics ask).
+    fn serving(
+        &self,
+        state: &Value,
+        log: &mut Vec<(&'static str, String)>,
+    ) -> Result<Serving<'_>, String> {
+        let entry = Seat::of(state)
+            .and_then(|s| self.entry_of(s))
+            .unwrap_or(&self.models[0]);
+        Ok(Serving::new(entry, entry.model(log)?, state))
     }
 
     /// The run's track, fresh when `state` is another run's.
@@ -1027,13 +1139,13 @@ impl AlphaDefect {
 
     fn dispatch(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         advice_for: &str,
         ctx: Context<'_>,
     ) -> Result<Value, InstinctError> {
-        self.dispatch_keep(model, t, state, advice_for, ctx, &mut None)
+        self.dispatch_keep(s, t, state, advice_for, ctx, &mut None)
     }
 
     /// [`Self::dispatch`], leaving the screen path's first read in `keep`
@@ -1042,24 +1154,24 @@ impl AlphaDefect {
     /// after the read.
     fn dispatch_keep(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         advice_for: &str,
         ctx: Context<'_>,
         keep: &mut Option<Read>,
     ) -> Result<Value, InstinctError> {
-        let version = FOOL_EXTERNAL_GAME_VERSION;
+        let (model, version) = (&*s.model, s.build.as_str());
         match advice_for {
-            "combat_action" => return self.combat(model, t, state, ctx),
+            "combat_action" => return self.combat(s, t, state, ctx),
             "card_select" if !get(state, "combat").is_null() => {
-                return self.fight_select(model, t, state, None);
+                return self.fight_select(s, t, state, None);
             }
             "card_reward" if sts2_advisor::screen_advice::is_fight_offer(state) => {
                 // A card generated into the fight (a card potion's offer):
                 // the in-fight select it is.
                 let select = sts2_advisor::screen_advice::fight_offer_as_select(state);
-                return self.fight_select(model, t, &select, None);
+                return self.fight_select(s, t, &select, None);
             }
             "treasure" => {
                 let offered: Vec<&Value> = py::list(state, "options")
@@ -1073,8 +1185,9 @@ impl AlphaDefect {
                     .collect();
                 if let [only] = offered.as_slice() {
                     let mut advice = instinct::lone_option(only);
-                    advice["note"] = json!(format!("{NOTE_TAG} · the chest's one relic"));
-                    return Ok(tag(advice, None, state, false));
+                    advice["note"] = json!(format!("{} · the chest's one relic", s.note_tag));
+                    let estimate = Self::unread_estimate(s, t, state);
+                    return Ok(tag(s, advice, estimate));
                 }
                 return Err(unavailable(tr(
                     "the chest relic is taken, not chosen, in AlphaDefect's game",
@@ -1173,11 +1286,21 @@ impl AlphaDefect {
         if let (Some(r), Some(p)) = (&read, ev.pick.take()) {
             *lock(&self.last) = Some((p, r.clone()));
         }
+        drop(ev);
         if read.is_some() {
             t.observed = true;
         }
         let advice = out?;
-        let mut advice = tag(advice, read.as_ref(), state, false);
+        // A screen answered without the model (one button, a remembered
+        // pick): the estimate is the position's all the same.
+        let est = match &read {
+            Some(r) => Some(estimate(r, state, false)),
+            None => Self::unread_estimate(s, t, state),
+        };
+        if est.is_some() {
+            t.estimate.clone_from(&est);
+        }
+        let mut advice = tag(s, advice, est);
         if let Some(read) = &read {
             annotate_screen(&mut advice, read);
         }
@@ -1187,12 +1310,12 @@ impl AlphaDefect {
     /// A `combat_action` board.
     fn combat(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         ctx: Context<'_>,
     ) -> Result<Value, InstinctError> {
-        self.combat_with(model, t, state, ctx, None)
+        self.combat_with(s, t, state, ctx, None)
     }
 
     /// [`Self::combat`], the root read by `root` when given (the frame
@@ -1202,14 +1325,15 @@ impl AlphaDefect {
     /// rules and the search start from.
     fn combat_with(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         ctx: Context<'_>,
         root: Option<&mut LaneRoot<'_>>,
     ) -> Result<Value, InstinctError> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
-        let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
+        let model = &*s.model;
+        let mut rm = s.graft(state)?;
         configure(&mut rm);
         let default_cfg = RecommendConfig::default();
         let cfg = ctx.cfg.unwrap_or(&default_cfg);
@@ -1220,7 +1344,7 @@ impl AlphaDefect {
         let room = room_kind(state);
         enter_live_combat(&mut rm, fight, state, room);
         let (pick, read) = match root {
-            None => self.read_fight(model, t, state, &mut rm, room, None)?,
+            None => self.read_fight(s, t, state, &mut rm, room, None)?,
             Some(root) => {
                 let roster = rm
                     .combat
@@ -1234,7 +1358,7 @@ impl AlphaDefect {
                 let mut read_root = |host: &Host, frame: &fool_alphadefect_adapter::obs::Frame| {
                     root(host, frame, slotted, &wire, roster.as_ref())
                 };
-                self.read_fight(model, t, state, &mut rm, room, Some(&mut read_root))?
+                self.read_fight(s, t, state, &mut rm, room, Some(&mut read_root))?
             }
         };
         t.snap_fight(&rm, state);
@@ -1254,13 +1378,21 @@ impl AlphaDefect {
         let state = slotted.as_ref().unwrap_or(state);
         let advice = sts2_advisor::combat_advice::instinct_combat_advice(&pick, state, &wire)
             .map_err(unavailable)?;
-        let mut advice = tag(advice, Some(&read), state, true);
+        let est = estimate(&read, state, true);
+        t.estimate = Some(est.clone());
+        let mut advice = tag(s, advice, Some(est));
         annotate_combat(&mut advice, &read, &pick.probs);
         let best = get(&advice, "best").clone();
         let mut timing = json!({"model": py::round(read.ms_model, 1)});
         let mut model_line = None;
         let mut hold = None;
+        let rules = live_rules_cfg_for(s.seat, &process_env);
         match plan_rollout(model, &t.host, &rm, state, &wire, pick.best, &best) {
+            // No rule to run: the model's own plan.
+            Ok(out) if !out.steps.is_empty() && !rules.any() => {
+                advice["plan"] = Value::Array(out.steps);
+                model_line = Some(out.line);
+            }
             Ok(out) if !out.steps.is_empty() => {
                 let (plan, held) = apply_rules(
                     &mut advice,
@@ -1271,7 +1403,7 @@ impl AlphaDefect {
                     state,
                     &wire,
                     &out,
-                    &live_rules_cfg(),
+                    &rules,
                 );
                 hold = held;
                 advice["plan"] = Value::Array(plan);
@@ -1311,8 +1443,9 @@ impl AlphaDefect {
         // Search last. With a fight net (`STS2_FIGHT_NET`) the segment
         // search stands in for the AD search, as in `run_eval --fight-net`
         // (the two never run together); without one, the AD search on a
-        // Boss or Elite decision no rule settled.
-        if crate::seg_live::enabled() {
+        // Boss or Elite decision no rule settled. The fight nets are the
+        // Fool's: a character played by its policy alone takes none.
+        if crate::seg_live::enabled() && !s.seat.policy_only() {
             crate::seg_live::apply(
                 &mut advice,
                 &mut timing,
@@ -1330,6 +1463,7 @@ impl AlphaDefect {
                 &mut advice,
                 &mut timing,
                 model,
+                s.seat,
                 &t.host,
                 &rm,
                 state,
@@ -1352,7 +1486,7 @@ impl AlphaDefect {
     /// The model on the grafted run `rm`, standing in its fight.
     fn read_fight(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         rm: &mut RunManager,
@@ -1369,7 +1503,7 @@ impl AlphaDefect {
         );
         let stepped = t.observed;
         let history = t.history(state);
-        let mut ev = AdEvaluator::new(model, &mut t.host, stepped, false);
+        let mut ev = AdEvaluator::new(&s.model, &mut t.host, stepped, false);
         ev.history = history;
         ev.block = crate::overrides::Block::of(state);
         ev.keyed = self.keyed;
@@ -1385,6 +1519,33 @@ impl AlphaDefect {
             )));
         }
         Ok((pick, read))
+    }
+
+    /// The estimate of an answer given without reading its screen: the model
+    /// on the run as it is rebuilt there (it stands on the map at the
+    /// player's node; `read_at` names that decision), on a copy of the host.
+    /// The run's last estimate (`read_at` null) when the rebuild does not
+    /// read; `None` with neither.
+    fn unread_estimate(s: &Serving<'_>, t: &RunTrack, state: &Value) -> Option<Value> {
+        let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Option<Value> {
+            let mut rm = s.graft(state).ok()?;
+            configure(&mut rm);
+            let mut host = t.host.clone();
+            let mut ev = AdEvaluator::new(&s.model, &mut host, t.observed, false);
+            ev.history = t.history(state);
+            ev.block = crate::overrides::Block::of(state);
+            ev.evaluate(&mut rm, &[]).ok()?;
+            let read = ev.first.take()?;
+            let mut e = estimate(&read, state, false);
+            e["read_at"] = json!(decision_type(&read.kind));
+            Some(e)
+        }));
+        got.ok().flatten().or_else(|| {
+            let mut e = t.estimate.clone()?;
+            e["read_at"] = Value::Null;
+            e["hp_now"] = json!(py::int_of(get(get(state, "run_state"), "hp")));
+            Some(e)
+        })
     }
 
     /// Note a decision the brain was not asked about (the fidelity check
@@ -1455,17 +1616,17 @@ impl AlphaDefect {
     ) -> Result<(Pick, Read), InstinctError> {
         restore_pets(&mut fight, state);
         crate::turn_history::seed(&mut fight, state);
-        let model = self.model(log).map_err(unavailable)?;
-        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let s = self.serving(state, log).map_err(unavailable)?;
+        let _tables = sts2_e2e::build::Scope::enter(s.build);
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, "combat_action");
-        t.arm(&model);
-        let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
+        t.arm(&s.model);
+        let mut rm = s.graft(state)?;
         configure(&mut rm);
         let room = sts2_advisor::instinct_combat::room_kind(state);
         sts2_advisor::instinct_combat::enter_live_combat(&mut rm, fight, state, room);
-        let out = self.read_fight(&model, t, state, &mut rm, room, None);
+        let out = self.read_fight(&s, t, state, &mut rm, room, None);
         if out.is_ok() {
             t.snap_fight(&rm, state);
         }
@@ -1811,8 +1972,9 @@ pub fn switch(env: Env<'_>, key: &str) -> Option<bool> {
 /// lethal and draw-first here, and veto, overblock and the fewest-actions
 /// pass in [`crate::rules35::Cfg::live`] and
 /// [`crate::rule_noop_select::Cfg::live`]). `STS2_RULES_LETHAL`,
-/// `STS2_RULES_DRAW_FIRST` and `STS2_RULES_NEXT_LETHAL` set to `on` or `off`
-/// turn one rule on or off, `STS2_RULES_SWAP=off` rule 2's card swaps.
+/// `STS2_RULES_DRAW_FIRST`, `STS2_RULES_NEXT_LETHAL` and
+/// `STS2_RULES_REORDER` (rule 2) set to `on` or `off` turn one rule on or
+/// off, `STS2_RULES_SWAP=off` rule 2's card swaps.
 /// `STS2_RULES=off` turns every rule off, whatever else is set.
 /// `STS2_RULES_BUDGET_MS` sets the budget.
 #[must_use]
@@ -1823,12 +1985,22 @@ pub fn live_rules_cfg() -> crate::rules::Cfg {
 /// [`live_rules_cfg`] under the environment `env`.
 #[must_use]
 pub fn live_rules_cfg_from(env: Env<'_>) -> crate::rules::Cfg {
+    live_rules_cfg_for(Seat::Fool, env)
+}
+
+/// [`live_rules_cfg_from`] for `seat`: a character played by its policy
+/// alone ([`Seat::policy_only`], the Silent) starts with every rule off, rule
+/// 2 too, and each is turned on as above, rule 2 by `STS2_RULES_REORDER=on`
+/// (without its swaps) or `STS2_RULES_SWAP=on` (with them).
+#[must_use]
+pub fn live_rules_cfg_for(seat: Seat, env: Env<'_>) -> crate::rules::Cfg {
     let all = env("STS2_RULES").as_deref() == Some("all");
+    let rule2 = all || !seat.policy_only();
     let mut cfg = crate::rules::Cfg {
         lethal: all,
         draw_first: all,
-        reorder: true,
-        swap: true,
+        reorder: rule2,
+        swap: rule2,
         next_lethal: all,
         ..crate::rules::Cfg::default()
     };
@@ -1846,6 +2018,10 @@ pub fn live_rules_cfg_from(env: Env<'_>) -> crate::rules::Cfg {
     }
     if let Some(on) = switch(env, "STS2_RULES_SWAP") {
         cfg.swap = on;
+        cfg.reorder |= on;
+    }
+    if let Some(on) = switch(env, "STS2_RULES_REORDER") {
+        cfg.reorder = on;
     }
     if env("STS2_RULES").as_deref() == Some("off") {
         cfg.lethal = false;
@@ -2672,12 +2848,13 @@ impl AlphaDefect {
     /// the planned set.
     fn fight_select(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         fight: Option<sts2_core::CombatState>,
     ) -> Result<Value, InstinctError> {
         use sts2_advisor::advisor_mirror::{confirm_selection_answer, selected_count};
+        let model = &*s.model;
         let t0 = Instant::now();
         let cards: Vec<Value> = py::list(state, "cards").to_vec();
         let floor = get(state, "floor").as_i64().unwrap_or(-1);
@@ -2713,7 +2890,7 @@ impl AlphaDefect {
                 }
                 None => confirm_selection_answer(state),
             };
-            advice = tag(advice, None, state, true);
+            advice = tag(s, advice, Some(plan.estimate));
             return Ok(advice);
         }
         let want: Vec<Ident> = cards
@@ -2721,7 +2898,7 @@ impl AlphaDefect {
             .map(mod_ident)
             .collect::<Option<_>>()
             .ok_or_else(|| unavailable(tr("an offered card AlphaDefect's engine does not know")))?;
-        let opened = self.open_select(t, state, &want, floor, fight)?;
+        let opened = self.open_select(s.build, t, state, &want, floor, fight)?;
         let Opened {
             mut host,
             mut rm,
@@ -2872,7 +3049,7 @@ impl AlphaDefect {
             .and_then(|&j| rows.iter().find(|r| r["label"] == json!(labels[j])))
             .and_then(|r| r["prob"].as_f64())
             .unwrap_or_else(|| probs.get(out.argmax()).copied().unwrap_or(0.0));
-        let head = format!("{NOTE_TAG} · {}", tr("in-fight select"));
+        let head = format!("{} · {}", s.note_tag, tr("in-fight select"));
         let mut timing_noop = None;
         let mut noop_fired = None;
         let mut note = format!(
@@ -2905,7 +3082,9 @@ impl AlphaDefect {
         }
         let mut advice = json!({"note": note, "options": rows, "best": best,
                                 "opened_by": opener});
-        advice = tag(advice, Some(&read), state, true);
+        let est = estimate(&read, state, true);
+        t.estimate = Some(est.clone());
+        advice = tag(s, advice, Some(est.clone()));
         advice["timing_ms"] = json!({"model": py::round(ms_model, 1)});
         if let Some((rec, ms)) = timing_noop {
             advice["timing_ms"]["noop_select"] = json!(py::round(ms, 1));
@@ -2918,6 +3097,7 @@ impl AlphaDefect {
             floor,
             picks: picked.iter().map(|&j| want[j]).collect(),
             head,
+            estimate: est,
         });
         *lock(&self.last) = Some((pick, read));
         Ok(advice)
@@ -2929,6 +3109,7 @@ impl AlphaDefect {
     /// select's source ([`select_source`]).
     fn open_select(
         &self,
+        build: GameVersion,
         t: &mut RunTrack,
         state: &Value,
         want: &[Ident],
@@ -2939,7 +3120,7 @@ impl AlphaDefect {
         match source.as_deref().and_then(turn_start_choice) {
             // A turn's hook opened it: no move to replay; the fight as the
             // select shows it, on the hook's choice.
-            Some((kind, origin)) => self.inject_select(t, state, want, kind, origin, fight),
+            Some((kind, origin)) => self.inject_select(build, t, state, want, kind, origin, fight),
             None => Self::replay_select(t, state, want, source.as_deref(), floor),
         }
     }
@@ -2992,6 +3173,7 @@ impl AlphaDefect {
     /// request is, with the hook's choice open over the offered hand cards.
     fn inject_select(
         &self,
+        build: GameVersion,
         t: &mut RunTrack,
         state: &Value,
         want: &[Ident],
@@ -3008,7 +3190,7 @@ impl AlphaDefect {
                 }
             }
         }
-        let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
+        let mut rm = graft_on(build, state)?;
         configure(&mut rm);
         let mut fight = match fight {
             Some(f) => f,
@@ -3094,13 +3276,13 @@ impl AlphaDefect {
         fight: Option<sts2_core::CombatState>,
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<Value, InstinctError> {
-        let model = self.model(log).map_err(unavailable)?;
-        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let s = self.serving(state, log).map_err(unavailable)?;
+        let _tables = sts2_e2e::build::Scope::enter(s.build);
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, "card_select");
-        t.arm(&model);
-        let out = self.fight_select(&model, t, state, fight);
+        t.arm(&s.model);
+        let out = self.fight_select(&s, t, state, fight);
         t.last_screen = Some("card_select".into());
         out
     }
@@ -3316,22 +3498,7 @@ fn card_label(c: &Value) -> String {
     "?".into()
 }
 
-/// The advice note's tag on the frame lane.
-const LANE_NOTE_TAG: &str = concat!("AlphaDefect ", model_version!());
-
 impl AlphaDefect {
-    /// The frame lane, opened on first use from the manifest beside the model.
-    ///
-    /// # Errors
-    ///
-    /// Why the lane is off (no manifest, or one the lane cannot serve).
-    pub fn lane(&self) -> Result<&crate::live::Lane, &str> {
-        self.lane
-            .get_or_init(|| crate::live::Lane::open(&self.path))
-            .as_ref()
-            .map_err(String::as_str)
-    }
-
     /// A request that carries the kit's frame (protocol v6), of any
     /// decision kind: answered from the frame ([`crate::live`]), track B on
     /// a fight turn, the annotation lane out of a fight; the old way, with
@@ -3339,7 +3506,7 @@ impl AlphaDefect {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn frame_v6(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         advice_for: &str,
@@ -3355,12 +3522,14 @@ impl AlphaDefect {
                 a
             })
         };
-        let lane = match self.lane() {
+        let model = &*s.model;
+        let note_tag = format!("AlphaDefect {}", s.entry.file.version);
+        let lane = match s.entry.lane() {
             Ok(lane) => lane,
             Err(why) => {
                 log.push(("warning", format!("alphadefect: frame lane off: {why}")));
                 let why = json!({"ok": false, "lane": "off", "why": why});
-                return refused(self.dispatch(model, t, state, advice_for, ctx), why);
+                return refused(self.dispatch(s, t, state, advice_for, ctx), why);
             }
         };
         let req = match frame {
@@ -3368,7 +3537,7 @@ impl AlphaDefect {
             Err(e) => {
                 let vs = [Violation::new("C-IN-2", e.to_string())];
                 log.push(("warning", format!("alphadefect: frame refused: {e}")));
-                return refused(self.dispatch(model, t, state, advice_for, ctx), crate::live::refused(&vs));
+                return refused(self.dispatch(s, t, state, advice_for, ctx), crate::live::refused(&vs));
             }
         };
         let mut adm = match lane.admit(&req) {
@@ -3376,7 +3545,7 @@ impl AlphaDefect {
             Err(vs) => {
                 let why: Vec<String> = vs.iter().map(|v| format!("{} {}", v.id, v.why)).collect();
                 log.push(("warning", format!("alphadefect: frame refused: {}", why.join("; "))));
-                return refused(self.dispatch(model, t, state, advice_for, ctx), crate::live::refused(&vs));
+                return refused(self.dispatch(s, t, state, advice_for, ctx), crate::live::refused(&vs));
             }
         };
         if let Some(v) = contract::surface_note(advice_for, req.kind) {
@@ -3387,10 +3556,10 @@ impl AlphaDefect {
         let kit = (!fight_turn).then(|| crate::live::frame_codec::copy(&adm.frame));
         let Context { names, cfg, mirror, session, sims } = ctx;
         let answered = if fight_turn {
-            let mut runner = LaneTrackB { brain: self, model, t: &mut *t, names, cfg };
-            lane.answer_checked(model, state, &req, adm, Some(&mut runner), LANE_NOTE_TAG)
+            let mut runner = LaneTrackB { brain: self, s, t: &mut *t, names, cfg };
+            lane.answer_checked(model, state, &req, adm, Some(&mut runner), &note_tag)
         } else {
-            lane.answer_checked(model, state, &req, adm, None, LANE_NOTE_TAG)
+            lane.answer_checked(model, state, &req, adm, None, &note_tag)
         };
         match answered {
             Ok(checked) => {
@@ -3399,7 +3568,7 @@ impl AlphaDefect {
                 let checked = match &kit {
                     Some(kit) => {
                         let ctx = Context { names, cfg, mirror, session, sims };
-                        let outcome = self.annotation(model, t, state, advice_for, ctx, kit);
+                        let outcome = self.annotation(s, t, state, advice_for, ctx, kit);
                         let ann = annotate::annotate(outcome, kit);
                         if ann.status == "failed" {
                             let why = ann.why.as_deref().unwrap_or("?");
@@ -3415,7 +3584,7 @@ impl AlphaDefect {
                 log.push(("warning", format!("alphadefect: frame lane failed: {e}")));
                 let ctx = Context { names, cfg, mirror, session, sims };
                 refused(
-                    self.dispatch(model, t, state, advice_for, ctx),
+                    self.dispatch(s, t, state, advice_for, ctx),
                     json!({"ok": false, "lane": "failed", "why": e}),
                 )
             }
@@ -3427,7 +3596,7 @@ impl AlphaDefect {
     /// reason), off in a fight and when `STS2_LIVE_ANNOTATE` is `off` / `0`.
     fn annotation(
         &self,
-        model: &Model,
+        s: &Serving<'_>,
         t: &mut RunTrack,
         state: &Value,
         advice_for: &str,
@@ -3444,7 +3613,7 @@ impl AlphaDefect {
         let t0 = Instant::now();
         let mut keep = None;
         let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.dispatch_keep(model, t, state, advice_for, ctx, &mut keep)
+            self.dispatch_keep(s, t, state, advice_for, ctx, &mut keep)
         }));
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let old = match got {
@@ -3497,17 +3666,17 @@ impl AlphaDefect {
     ///
     /// No model, or the old path read nothing (with its reason).
     pub fn screen_read(&self, state: &Value, advice_for: &str) -> Result<Read, String> {
-        let model = self.model(&mut Vec::new())?;
-        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let s = self.serving(state, &mut Vec::new())?;
+        let _tables = sts2_e2e::build::Scope::enter(s.build);
         let names = sts2_advisor::display_names::Names::default();
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, advice_for);
-        t.arm(&model);
+        t.arm(&s.model);
         let ctx = Context { names: &names, cfg: None, mirror: None, session: None, sims: None };
         let mut keep = None;
         let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.dispatch_keep(&model, t, state, advice_for, ctx, &mut keep)
+            self.dispatch_keep(&s, t, state, advice_for, ctx, &mut keep)
         }));
         t.last_screen = Some(advice_for.to_string());
         match (keep, got) {
@@ -3586,12 +3755,13 @@ impl AlphaDefect {
     pub fn live_probe(&self, state: &Value) -> Result<LiveProbe, String> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
         let map = crate::live::sync::EntityMap::of_board(state).map_err(|e| e.to_string())?;
-        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let build = seat::build_of(state);
+        let _tables = sts2_e2e::build::Scope::enter(build);
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, "combat_action");
         let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<LiveProbe, String> {
-            let (mut rm, _) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)
+            let mut rm = graft_on(build, state)
                 .map_err(|e| rebuild_reason(&InstinctError::from(e)))?;
             configure(&mut rm);
             let (mut fight, wire, _) =
@@ -3680,7 +3850,7 @@ fn lane_line(advice: &Value, gate: Value) -> crate::live::tactics::Line {
 /// with the frame's handles (`G-B1`).
 struct LaneTrackB<'r> {
     brain: &'r AlphaDefect,
-    model: &'r Model,
+    s: &'r Serving<'r>,
     t: &'r mut RunTrack,
     names: &'r sts2_advisor::display_names::Names,
     cfg: Option<&'r RecommendConfig>,
@@ -3727,9 +3897,9 @@ impl crate::live::tactics::Runner for LaneTrackB<'_> {
             };
             let ctx = Context { names: self.names, cfg: self.cfg, mirror: None, session: None, sims: None };
             let brain = self.brain;
-            let model = self.model;
+            let s = self.s;
             std::panic::catch_unwind(AssertUnwindSafe(|| {
-                brain.combat_with(model, t, board, ctx, Some(&mut read))
+                brain.combat_with(s, t, board, ctx, Some(&mut read))
             }))
         };
         match got {
@@ -3751,17 +3921,21 @@ impl crate::live::tactics::Runner for LaneTrackB<'_> {
 
 impl ExternalBrain for AlphaDefect {
     fn capabilities(&self, log: &mut Vec<(&'static str, String)>) -> Vec<Value> {
-        if self.model(log).is_ok() {
-            vec![json!({"character": "Fool", "game_version": FOOL_EXTERNAL_GAME_VERSION})]
-        } else {
-            Vec::new()
-        }
+        self.models
+            .iter()
+            .filter(|e| e.model(log).is_ok())
+            .flat_map(|e| e.file.capabilities())
+            .collect()
     }
 
     fn plays(&self, state: &Value) -> bool {
-        is_fool(state)
-            && sts2_advisor::headless::game_version(state).ok().flatten()
-                == Some(FOOL_EXTERNAL_GAME_VERSION)
+        let Some(seat) = Seat::of(state).filter(|&s| self.entry_of(s).is_some()) else {
+            return false;
+        };
+        sts2_advisor::headless::game_version(state)
+            .ok()
+            .flatten()
+            .is_some_and(|v| seat.builds().iter().any(|b| b.as_str() == v))
     }
 
     fn advise(
@@ -3771,23 +3945,23 @@ impl ExternalBrain for AlphaDefect {
         ctx: Context<'_>,
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<Value, InstinctError> {
-        let model = self.model(log).map_err(unavailable)?;
+        let s = self.serving(state, log).map_err(unavailable)?;
         if sts2_advisor::instinct_advisor::is_coop(state) {
             return Err(unavailable(tr("AlphaDefect plays single-player runs only")));
         }
-        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let _tables = sts2_e2e::build::Scope::enter(s.build);
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, advice_for);
-        t.arm(&model);
+        t.arm(&s.model);
         let mut lane_log = Vec::new();
         let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
             // Any decision the mod sends its kit's frame for (protocol v6):
             // a fight turn, a card select in a fight, every screen out of one.
             if let Some(frame) = crate::live::wire::frame_of(state) {
-                return self.frame_v6(&model, t, state, advice_for, frame, ctx, &mut lane_log);
+                return self.frame_v6(&s, t, state, advice_for, frame, ctx, &mut lane_log);
             }
-            self.dispatch(&model, t, state, advice_for, ctx)
+            self.dispatch(&s, t, state, advice_for, ctx)
         }));
         log.append(&mut lane_log);
         match out {
@@ -3812,12 +3986,17 @@ impl ExternalBrain for AlphaDefect {
     }
 
     fn frame_lane(&self) -> Option<Value> {
-        self.lane().ok().map(|_| crate::live::wire::capability())
+        self.models
+            .iter()
+            .any(|e| e.lane().is_ok())
+            .then(crate::live::wire::capability)
     }
 
     fn reset(&self, reason: &str) -> Option<String> {
-        if let Some(Ok(lane)) = self.lane.get() {
-            lane.reset();
+        for e in &self.models {
+            if let Some(Ok(lane)) = e.lane.get() {
+                lane.reset();
+            }
         }
         let mut t = lock(&self.run);
         let had = t.key.is_some();
@@ -3867,7 +4046,8 @@ mod tests {
             format!("data/alphadefect/fool_{MODEL_VERSION}.onnx")
         );
         assert_eq!(MODEL_NAME, format!("alphadefect-fool-{MODEL_VERSION}"));
-        assert!(NOTE_TAG.starts_with(&format!("AlphaDefect {MODEL_VERSION} ")));
+        let file = ModelFile::new(PathBuf::from(MODEL_RELPATH));
+        assert_eq!(file.wire_name(Seat::Fool), MODEL_NAME);
     }
 
     /// The `RouteSummary` records of `f`.
@@ -4033,7 +4213,7 @@ mod tests {
     fn read_board(board: &Value, fight: Option<sts2_core::CombatState>) -> FightSnap {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
         sts2_advisor::serve::install_engine();
-        let (mut rm, _) = graft::graft_run(board, FOOL_EXTERNAL_GAME_VERSION).expect("a graft");
+        let (mut rm, _) = graft::graft_run(board, "v0.114.0").expect("a graft");
         configure(&mut rm);
         let (built, _, _) =
             combat_fight_remapped(board, &RecommendConfig::default(), None).expect("a fight");
@@ -4220,7 +4400,7 @@ mod tests {
             t.fight = Some(read_board(&board, None));
             let want = idents(&offer);
             let opened = ad
-                .open_select(&mut t, &select, &want, floor, None)
+                .open_select(GameVersion::V0_114_0, &mut t, &select, &want, floor, None)
                 .unwrap_or_else(|e| panic!("{offer:?}: {e:?}"));
             assert_eq!(opened.opener, END_TURN_OPENER, "{offer:?}");
             assert_eq!(opened.map, [0, 1]);
@@ -4432,7 +4612,7 @@ mod tests {
         };
         let mut advice = json!({
             "best": {"action": "play", "card_index": 0, "label": "card 0"},
-            "note": format!("{NOTE_TAG} · combat turn"),
+            "note": "AlphaDefect v1 (no search) · combat turn",
             "options": [opt(0, true, 0.6), opt(1, false, 0.3)],
         });
         let plan = vec![json!({"action": "play", "card_index": 1, "label": "Deep Stretch"})];

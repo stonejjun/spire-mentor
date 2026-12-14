@@ -1,6 +1,7 @@
 //! The AlphaDefect brain against the AlphaDefect host it imitates.
 //!
-//! Plays Fool A10 runs (v0.114.0) with the adapter's [`Host`] and the model
+//! Plays A10 runs (the Fool's on v0.114.0; `--character silent` and
+//! `--game-version v0.115.0` for others) with the adapter's [`Host`] and the model
 //! (the reference: what AlphaDefect sees in its own runs, as in lockstep),
 //! and at the decisions the mod asks about builds the state the mod would
 //! send from the reference run (run envelope, map, RNG cursors, the screen's
@@ -35,6 +36,10 @@
 //! reference's moves as the mod reports them (`human_action`). The frame
 //! diff then lists every model input the live path gets wrong.
 //!
+//! Every answer the brain sends is also held to what the mod reads off it
+//! ([`AnswerTally`]): finite win probabilities, the crown on the model's
+//! greedy move, and which answers a rule or the search had a part in.
+//!
 //! Diagnostics: `FID_TOP=N` diff keys per surface, `FID_BOARD_DUMP=1` each
 //! board and its engine wire's player, `FID_KEY=<prefix>`
 //! prints the frames whose diff starts so, `FID_KINDS=1` every decision's
@@ -44,6 +49,8 @@
 //! ```text
 //! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 16 \
 //!     --fight wire --block --lookahead
+//! cargo +1.99.1 run --release --example fidelity -- --character silent \
+//!     --game-version v0.115.0 --model silent_v2600.onnx --fight board --block
 //! ```
 
 use std::collections::BTreeMap;
@@ -80,6 +87,9 @@ struct Args {
     /// `--fight board`: carry the advisor's fight mirror across each fight,
     /// following the reference's moves as the mod reports them.
     mirror: bool,
+    /// Whose runs are played, and on which build.
+    character: sts2_core::CharacterId,
+    game_version: GameVersion,
 }
 
 fn parse_args() -> Args {
@@ -99,6 +109,8 @@ fn parse_args() -> Args {
         block: false,
         plans: false,
         mirror: false,
+        character: sts2_core::CharacterId::Fool,
+        game_version: GameVersion::V0_114_0,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -111,6 +123,11 @@ fn parse_args() -> Args {
             "--fight" => a.fight = next,
             "--model" => a.model = PathBuf::from(next),
             "--show" => a.show = next.parse().expect("--show"),
+            "--character" => {
+                a.character = fool_alphadefect_adapter::host::character(&next.to_uppercase())
+                    .expect("--character");
+            }
+            "--game-version" => a.game_version = next.parse().expect("--game-version"),
             "--max-steps" => a.max_steps = next.parse().expect("--max-steps"),
             "--dump" => a.dump = Some(PathBuf::from(next)),
             "--block" => {
@@ -154,6 +171,7 @@ fn action_key(a: &RunAction, combat: bool) -> Value {
 fn card_obj(c: &sts2_core::cards::Card, index: Option<usize>) -> Value {
     let mut o = json!({
         "id": c.card_id.to_python_name(),
+        "type": format!("{:?}", c.card_type),
         "upgrade_level": i64::from(u8::from(c.upgraded)) + i64::from(c.extra_upgrades),
     });
     if let Some((id, n)) = sts2_wire::emit::run_manager::card_enchantment(&c.enchantments) {
@@ -249,10 +267,10 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
         "seed": seed,
         "act": rs.act_index,
         "floor": rs.total_floor + i32::from(rs.act_index),
-        "game_version": "v0.114.0",
+        "game_version": rs.game_version.as_str(),
         "player_count": 1,
         "run_state": {
-            "character": "FOOL",
+            "character": format!("{:?}", rs.character_id).to_uppercase(),
             "ascension": rs.ascension_level,
             "hp": rs.current_hp,
             "max_hp": rs.max_hp,
@@ -555,35 +573,21 @@ fn board_card(c: &Value, pile: &str, st: &sts2_core::CombatState) -> Value {
         "base_replay_count",
         "affliction",
         "affliction_stacks",
+        "enchantment",
+        "enchantment_amount",
     ] {
         if let Some(v) = c.get(k).filter(|v| !v.is_null()) {
             o[k] = v.clone();
         }
     }
-    if let Some(e) = c
-        .get("enchantments")
-        .and_then(Value::as_array)
-        .and_then(|e| e.first())
-    {
-        o["enchantment"] = e
-            .get(0)
-            .or_else(|| e.get("id"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        o["enchantment_amount"] = e
-            .get(1)
-            .or_else(|| e.get("amount"))
-            .cloned()
-            .unwrap_or(Value::Null);
-    }
     // The layered costs (`SafePersistentCost` & co.): what the instance's
     // own cost becomes once this turn's modifiers wear off, once it is
     // played, and both; sent only where it differs.
-    let card = c["stable_idx"]
+    let live = c["stable_idx"]
         .as_u64()
         .and_then(|u| sts2_core::CardUid::new(u32::try_from(u).ok()?))
         .and_then(|u| sts2_core::card_by_uid(&st.cards, u));
-    if let Some(card) = card.filter(|k| !k.is_x_cost() && !k.cost.mods().is_empty()) {
+    if let Some(card) = live.filter(|k| !k.is_x_cost() && !k.cost.mods().is_empty()) {
         let now = card.cost.local().max(0);
         let mut next = card.cost;
         next.end_of_turn_cleanup();
@@ -611,9 +615,26 @@ fn board_card(c: &Value, pile: &str, st: &sts2_core::CombatState) -> Value {
     if !vars.is_empty() {
         o["combat_vars"] = Value::Object(vars);
     }
-    for k in ["retain", "ethereal", "innate"] {
-        if c.get(k).and_then(Value::as_bool) == Some(true) {
+    // The keywords as the mod's bools: the engine's wire names the first two
+    // in a hand card's `flags`, and leaves Retain out.
+    for k in ["ethereal", "innate"] {
+        if c["flags"].as_array().is_some_and(|f| f.contains(&json!(k))) {
             o[k] = json!(true);
+        }
+    }
+    if let Some(card) = live {
+        o["type"] = json!(format!("{:?}", card.card_type));
+        let (p, uid) = (&st.player, card.uid);
+        let retain = sts2_core::card_effects::card_retain_inst(card);
+        let sly = sts2_core::card_effects::card_sly_in(card.card_id, st.game_version)
+            || p.sly_this_combat.contains(&uid);
+        for (k, on) in [
+            ("retain", retain),
+            ("will_retain", retain || p.retain_this_turn.contains(&uid)),
+            ("sly", sly),
+            ("sly_this_turn", sly || p.sly_this_turn.contains(&uid)),
+        ] {
+            o[k] = json!(on);
         }
     }
     o
@@ -939,6 +960,106 @@ fn request(
     }
 }
 
+/// The answers as the mod reads them: the estimate's win probabilities, the
+/// crown on the model's greedy move, and who had a part in the move.
+#[derive(Default)]
+struct AnswerTally {
+    n: usize,
+    /// By `advice.model`, and by the note's brain tag.
+    models: BTreeMap<String, usize>,
+    tags: BTreeMap<String, usize>,
+    /// Records of a rule or a search on the answer (`rules`, `search`, ...).
+    records: BTreeMap<&'static str, usize>,
+    /// What is wrong with an answer, with the first example.
+    wrong: BTreeMap<String, (usize, String)>,
+    /// `p_run` and `p_run_hazard`: lowest and highest seen.
+    p_run: Option<(f64, f64)>,
+    p_run_hazard: Option<(f64, f64)>,
+    samples: BTreeMap<&'static str, String>,
+}
+
+impl AnswerTally {
+    fn note(&mut self, a: &Value, surface: &'static str, fight: bool, read: Option<&(Pick, Read)>) {
+        self.n += 1;
+        *self.models.entry(a["model"].to_string()).or_default() += 1;
+        let note = a["note"].as_str().unwrap_or("");
+        *self.tags.entry(note.split(" · ").next().unwrap_or("").into()).or_default() += 1;
+        for k in ["rules", "search", "dominance", "reordered", "draw_first"] {
+            if a.get(k).is_some_and(|v| !v.is_null()) {
+                *self.records.entry(k).or_default() += 1;
+            }
+        }
+        let mut bad = Vec::new();
+        let e = &a["estimate"];
+        for (k, seen) in [
+            ("p_run", &mut self.p_run),
+            ("p_run_hazard", &mut self.p_run_hazard),
+        ] {
+            match e[k].as_f64().filter(|p| (0.0..=1.0).contains(p)) {
+                Some(p) => {
+                    let (lo, hi) = seen.unwrap_or((p, p));
+                    *seen = Some((lo.min(p), hi.max(p)));
+                }
+                None => bad.push(format!("estimate.{k} is no probability")),
+            }
+        }
+        for k in ["expected_floor", "v_pub"] {
+            if e[k].as_f64().is_none() {
+                bad.push(format!("estimate.{k} is no number"));
+            }
+        }
+        if !e["milestones"].is_object() {
+            bad.push("estimate.milestones is missing".into());
+        }
+        if surface == "combat_action" && !(e["p_fight"].is_f64() && e["hp_loss_mean"].is_f64()) {
+            bad.push("a fight's estimate without p_fight or hp_loss_mean".into());
+        }
+        if fight && read.is_some_and(|(_, r)| !r.out.logits.iter().all(|x| x.is_finite())) {
+            bad.push("a logit is not finite".into());
+        }
+        // The crowned row holds the policy's greedy candidate: its row's
+        // probability is at least that candidate's (rows that share a button
+        // are summed).
+        let rows = a["options"].as_array().map_or(&[][..], Vec::as_slice);
+        let crowned: Vec<&Value> = rows.iter().filter(|o| o["is_best"] == json!(true)).collect();
+        if let ([row, ..], Some((pick, _))) = (crowned.as_slice(), read) {
+            let p = crowned.iter().filter_map(|r| r["prob"].as_f64()).fold(0.0, f64::max);
+            if p + 1e-4 < pick.probs[pick.best] {
+                bad.push(format!("{surface}: the crown is not on the greedy move"));
+            }
+            for k in ["card_index", "target_index", "slot", "index"] {
+                let (b, r) = (&a["best"][k], &row[k]);
+                if crowned.len() == 1 && !b.is_null() && !r.is_null() && b != r {
+                    bad.push(format!("{surface}: best and the crowned row differ"));
+                }
+            }
+        } else if !["one option", "it picked"].iter().any(|n| note.contains(n)) {
+            bad.push(format!("{surface}: no crowned row or no read"));
+        }
+        for b in bad {
+            let e = self.wrong.entry(b).or_insert_with(|| (0, a.to_string()));
+            e.0 += 1;
+        }
+        self.samples.entry(surface).or_insert_with(|| {
+            json!({"model": a["model"], "note": note, "best": a["best"], "estimate": e}).to_string()
+        });
+    }
+
+    fn print(&self) {
+        println!(
+            "\nanswers {}: models {:?}, tags {:?}, rule or search records {:?}",
+            self.n, self.models, self.tags, self.records
+        );
+        println!("  p_run {:?}, p_run_hazard {:?}", self.p_run, self.p_run_hazard);
+        for (what, (n, e)) in &self.wrong {
+            println!("  WRONG {n} x {what}: {}", e.chars().take(600).collect::<String>());
+        }
+        for (s, x) in &self.samples {
+            println!("  sample {s}: {x}");
+        }
+    }
+}
+
 /// The turn plan's choice steps against the reference's picks there.
 #[derive(Default)]
 struct PlanTally {
@@ -1055,7 +1176,7 @@ fn frame_diff(a: &FrameCopy, b: &FrameCopy) -> Vec<String> {
 
 fn main() {
     let args = parse_args();
-    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+    let _scope = sts2_e2e::build::Scope::enter(args.game_version);
     sts2_core::event_log::arm_new_combats(true);
     let model = Model::load(&args.model).expect("model");
     let brain = AlphaDefect::new(args.model.clone())
@@ -1074,17 +1195,20 @@ fn main() {
     let cfg = sts2_advisor::search::RecommendConfig::default();
     let mut mirror = sts2_advisor::advisor_mirror::AdvisorMirror::new(true, false);
     let mut plan_tally = PlanTally::default();
+    let mut answers = AnswerTally::default();
     let mut ref_carry = fool_alphadefect_adapter::obs::ObsState::default();
     for s in args.start..args.start + args.count {
         let seed = format!("{}{s:05}", args.prefix);
-        let (mut host, mut rm) = Host::new_run_after(std::mem::take(&mut ref_carry), &RunConfig {
+        let (mut host, mut rm) = Host::new_run_as(std::mem::take(&mut ref_carry), &RunConfig {
             seed: seed.clone(),
             ascension: 10,
             stall_turns: 20,
             loop_cut: true,
-            route_summary: false,
-        })
+            route_summary: sts2_alphadefect::backend::MODEL_ROUTE_SUMMARY,
+        }, sts2_core::GameMode::Standard, args.character)
         .expect("new run");
+        host.obs_state_mut().set_format(model.obs_format().ver);
+        host.obs_state_mut().set_tactical(model.tactical().ver);
         brain.reset("new seed");
         EVENT_FIGHT_FLOOR.store(-99, std::sync::atomic::Ordering::Relaxed);
         let mut stepped = false;
@@ -1361,7 +1485,11 @@ fn main() {
                         use std::io::Write as _;
                         *n += 1;
                         request_id += 1;
-                        let mut m = msg.clone();
+                        // With `--fight board`, the board the brain is asked about.
+                        let board = (surface == "combat_action" && args.fight == "board")
+                            .then(|| mod_board(&rm, &msg))
+                            .flatten();
+                        let mut m = board.unwrap_or_else(|| msg.clone());
                         m["type"] = json!("advice_request");
                         m["advice_for"] = json!(surface);
                         m["brain"] = json!("instinct");
@@ -1381,7 +1509,7 @@ fn main() {
                         // import and the advisor's fight mirror.
                         let board = mod_board(&rm, &msg).ok_or_else(|| "no board".to_string());
                         if let (Ok(b), Ok(_)) = (&board, std::env::var("FID_BOARD_DUMP")) {
-                            let w = sts2_advisor::board::combat_wire(b, Some("Fool"), 10, 0, 0);
+                            let w = sts2_advisor::board::combat_wire(b, None, 10, 0, 0);
                             eprintln!("BOARD {b}");
                             eprintln!("WIRE {:?}", w.map(|(w, warn)| (w["player"].clone(), warn)));
                         }
@@ -1395,7 +1523,10 @@ fn main() {
                             };
                             let r = brain
                                 .advise(&b, "combat_action", ctx, &mut log)
-                                .map(|_| brain.last())
+                                .map(|a| {
+                                    answers.note(&a, "combat_action", true, brain.last().as_ref());
+                                    brain.last()
+                                })
                                 .map_err(|e| e.to_string());
                             let _ = mirror.take_log();
                             r
@@ -1440,7 +1571,10 @@ fn main() {
                         };
                         brain
                             .advise_fight_select(&msg, fight, &mut log)
-                            .map(|_| brain.last())
+                            .map(|a| {
+                                answers.note(&a, "fight_select", true, brain.last().as_ref());
+                                brain.last()
+                            })
                             .map_err(|e| e.to_string())
                     } else {
                         let ctx = Context {
@@ -1452,7 +1586,10 @@ fn main() {
                         };
                         brain
                             .advise(&msg, surface, ctx, &mut log)
-                            .map(|_| brain.last())
+                            .map(|a| {
+                                answers.note(&a, surface, false, brain.last().as_ref());
+                                brain.last()
+                            })
                             .map_err(|e| e.to_string())
                     };
                 ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1640,6 +1777,7 @@ fn main() {
             plan_tally.stopped
         );
     }
+    answers.print();
     ms.sort_by(f64::total_cmp);
     if !ms.is_empty() {
         println!(
