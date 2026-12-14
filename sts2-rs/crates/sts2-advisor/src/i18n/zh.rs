@@ -153,6 +153,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("the engine has no Neow offer like this ({e})", "引擎没有这样的涅奥奖励（{e}）"),
     ("the rebuilt Neow offers other relics than the screen", "重建的涅奥提供的遗物与界面不同"),
     ("unexpected map move {action}", "意外的地图移动 {action}"),
+    (" · use {potion} first", " · 先使用 {potion}"),
     ("Instinct's map moves do not match the screen's nodes", "直觉的地图移动与界面上的节点对不上"),
     ("Instinct sees {n} paths, the map shows {m}", "直觉看到 {n} 条路线，地图上有 {m} 条"),
     ("Instinct's best move is not on the map", "直觉的最佳移动不在地图上"),

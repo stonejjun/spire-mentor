@@ -2208,6 +2208,12 @@ fn node_label(node: &Value) -> String {
 /// mod's `nodes[]` name the same children with their `index` (what the
 /// takeover clicks) and their coordinate (where the HUD pins the score).
 ///
+/// A policy that uses potions out of a fight (AlphaDefect's) is also offered
+/// the belt's there (`use_potion_ooc`), which the map's buttons cannot
+/// answer: the rows stay the paths, with the policy's own probabilities, the
+/// likeliest one crowned. When a potion is the greedy move it is named in
+/// the note and in `potion_first` (`{slot, id, prob}`).
+///
 /// # Errors
 ///
 /// The student's moves do not match the screen's nodes.
@@ -2222,6 +2228,7 @@ pub fn map_advice(pick: &Pick, state: &Value) -> Result<Value> {
             .copied()
     };
     let mut options: Vec<Value> = Vec::new();
+    let mut potion_first = None;
     for cls in py::list(&pick.decision, "classes") {
         let ci = py::int_of(py::get(cls, "class"));
         let action = py::as_list(py::get(cls, "actions"))
@@ -2229,6 +2236,12 @@ pub fn map_advice(pick: &Pick, state: &Value) -> Result<Value> {
             .filter(|a| py::truthy(a))
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if py::get(&action, "action").as_str() == Some("use_potion_ooc") {
+            if usize::try_from(ci).ok() == Some(pick.best) {
+                potion_first = Some(potion_on_map(pick, &action, state));
+            }
+            continue;
+        }
         if py::get(&action, "action").as_str() != Some("move") {
             return Err(unavailable(trf(
                 "unexpected map move {action}",
@@ -2271,23 +2284,55 @@ pub fn map_advice(pick: &Pick, state: &Value) -> Result<Value> {
             &[("n", &options.len()), ("m", &nodes.len())],
         )));
     }
+    if potion_first.is_some() {
+        // The first of the likeliest, as a greedy read takes.
+        let top = options.iter_mut().rev().max_by(|a, b| {
+            let p = |o: &Value| o["prob"].as_f64().unwrap_or(0.0);
+            p(a).total_cmp(&p(b))
+        });
+        if let Some(o) = top {
+            o["is_best"] = json!(true);
+        }
+    }
     let best = options
         .iter()
         .find(|o| o["is_best"] == json!(true))
         .cloned()
         .ok_or_else(|| unavailable(tr("Instinct's best move is not on the map")))?;
-    let note = crate::instinct::note_for(pick, best["prob"].as_f64().unwrap_or(0.0));
+    let mut note = crate::instinct::note_for(pick, best["prob"].as_f64().unwrap_or(0.0));
+    if let Some(p) = &potion_first {
+        note.push_str(&trf(
+            " · use {potion} first",
+            &[("potion", &py::str_of(&p["id"]))],
+        ));
+    }
     options.sort_by(|a, b| {
         b["prob"]
             .as_f64()
             .unwrap_or(0.0)
             .total_cmp(&a["prob"].as_f64().unwrap_or(0.0))
     });
-    Ok(json!({
+    let mut advice = json!({
         "note": note,
         "options": options,
         "best": {"action": "choose", "index": best["index"], "label": best["label"]},
-    }))
+    });
+    if let Some(p) = potion_first {
+        advice["potion_first"] = p;
+    }
+    Ok(advice)
+}
+
+/// The greedy `use_potion_ooc` of a map decision: its belt slot, the potion
+/// the run holds there and the policy's probability.
+fn potion_on_map(pick: &Pick, action: &Value, state: &Value) -> Value {
+    let slot = py::int_of(py::get(action, "potion_slot"));
+    let held = dicts(py::get(state, "run_state"), "potions")
+        .into_iter()
+        .find(|p| py::get(p, "slot").as_i64() == Some(slot))
+        .map_or(Value::Null, |p| py::get(p, "id").clone());
+    let prob = pick.probs.get(pick.best).copied().unwrap_or(0.0);
+    json!({"slot": slot, "id": held, "prob": py::round(prob, 4)})
 }
 
 /// `advice.path` for Instinct: the student's own MAP choice, hop by hop.
@@ -2465,6 +2510,50 @@ mod tests {
         assert_eq!(screen_room(&json!({}), Some("event")), Some("event"));
         assert_eq!(screen_room(&json!({}), Some("combat_action")), None);
         assert_eq!(screen_room(&json!({}), None), None);
+    }
+
+    /// A potion usable on the map is no path: the paths are answered, and a
+    /// greedy potion is named beside the likeliest of them.
+    #[test]
+    fn a_potion_on_the_map_leaves_the_paths_answered() {
+        let state = json!({
+            "nodes": [{"col": 0, "row": 1, "index": 0, "type": "Monster"},
+                      {"col": 3, "row": 1, "index": 1, "type": "Elite"}],
+            "run_state": {"potions": [{"slot": 0, "empty": true},
+                                      {"slot": 1, "id": "BLOOD_POTION"}]},
+        });
+        let pick = |probs: [f64; 3], best| Pick {
+            decision: json!({"classes": [
+                {"class": 0, "actions": [{"action": "use_potion_ooc", "potion_slot": 1}]},
+                {"class": 1, "actions": [{"action": "move", "col": 0}]},
+                {"class": 2, "actions": [{"action": "move", "col": 3}]},
+            ]}),
+            probs: probs.to_vec(),
+            best,
+            ms: 1.0,
+            extra: Vec::new(),
+        };
+        let a = map_advice(&pick([0.6, 0.1, 0.3], 0), &state).unwrap();
+        assert_eq!(a["best"]["index"], 1);
+        assert_eq!(
+            a["potion_first"],
+            json!({"slot": 1, "id": "BLOOD_POTION", "prob": 0.6})
+        );
+        assert!(a["note"]
+            .as_str()
+            .unwrap()
+            .ends_with("use BLOOD_POTION first"));
+        let rows = a["options"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().filter(|o| o["is_best"] == json!(true)).count(),
+            1
+        );
+        // A path is the greedy move: the potion goes unmentioned.
+        let a = map_advice(&pick([0.2, 0.5, 0.3], 1), &state).unwrap();
+        assert_eq!(a["best"]["index"], 0);
+        assert!(a.get("potion_first").is_none());
+        assert!(!a["note"].as_str().unwrap().contains("first"));
     }
 
     #[test]
