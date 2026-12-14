@@ -553,8 +553,20 @@ fn translate_card(
         {
             flags.push("unplayable");
         }
+        flags.extend(instance_flags(card));
         if !flags.is_empty() {
             spec.insert("flags".into(), json!(flags));
+        }
+    } else {
+        // Any other pile: the keyword a power gave the instance for the fight
+        // (Phantom Blades' Retain on a Shiv), and the Sly and single-turn
+        // halves under the emitter's key for them.
+        if truthy(card.get("retain")) {
+            spec.insert("flags".into(), json!(["retain"]));
+        }
+        let flags = instance_flags(card);
+        if !flags.is_empty() {
+            spec.insert("pile_flags".into(), json!(flags));
         }
     }
     if let Some(ench) = get(card, "enchantment")
@@ -604,6 +616,24 @@ fn translate_card(
         spec.insert("base_replay_count".into(), json!(n));
     }
     Ok(Value::Object(spec))
+}
+
+/// The mod's `sly` / `sly_this_turn` / `will_retain` as the wire's `sly` /
+/// `sly_turn` / `retain_turn` (`sts2_hint/adapter.py` `_flags_for_card`). The
+/// last two are C#'s `keyword || this turn`, so the keyword is taken off:
+/// what is left is the one-turn grant (Hand Trick, Well-Laid Plans).
+fn instance_flags(card: &Value) -> Vec<&'static str> {
+    let on = |k: &str| truthy(card.get(k));
+    let mut flags = Vec::new();
+    if on("sly") {
+        flags.push("sly");
+    } else if on("sly_this_turn") {
+        flags.push("sly_turn");
+    }
+    if on("will_retain") && !on("retain") {
+        flags.push("retain_turn");
+    }
+    flags
 }
 
 /// `_translate_relic` (both stages): a registry-valid `id`, else the title
@@ -1433,6 +1463,14 @@ pub fn combat_wire_from_bridge(
     let mut relics = Vec::new();
     for (i, r) in arr(run_state, "relics").iter().enumerate() {
         match translate_relic(r, &format!("$.player.relics[{i}]")) {
+            // A relic that only acts when it is picked up (Neow's Sacrifice,
+            // Dowsing Rod) has no combat side, and the engine's fight refuses
+            // the whole board over one.
+            Ok(v)
+                if v["id"]
+                    .as_str()
+                    .and_then(sts2_wire::state_dict::relic_kind_from_python_name)
+                    .is_none() => {}
             Ok(v) => relics.push(v),
             Err(e) => {
                 let name = get(r, "name")
@@ -1711,6 +1749,61 @@ mod tests {
             json!("BOTTLED_SONG")
         );
         assert!(w.is_empty());
+    }
+
+    /// A board with a pickup-only relic, a power-granted Retain in a pile and
+    /// the Silent's Sly grants: the engine takes it and keeps the grants.
+    #[test]
+    fn pickup_only_relics_and_instance_keywords_reach_the_engine() {
+        let shiv = |extra: Value| {
+            let mut c = json!({"id": "SHIV", "type": "Attack", "cost": 0});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        let board = json!({
+            "type": "combat_action", "round": 2,
+            "player": {"hp": 50, "max_hp": 70, "block": 0, "energy": 2, "max_energy": 3, "powers": []},
+            "hand": [shiv(json!({"retain": true, "will_retain": true})),
+                     shiv(json!({"sly_this_turn": true, "will_retain": true})),
+                     shiv(json!({"sly": true, "sly_this_turn": true}))],
+            "draw_pile": {"cards": [shiv(json!({"sly": true, "sly_this_turn": true}))]},
+            "discard_pile": {"cards": [shiv(json!({"sly_this_turn": true}))]},
+            "exhaust_pile": {"cards": [shiv(json!({"retain": true, "will_retain": true}))]},
+            "enemies": [{"id": "NIBBIT", "name": "Nibbit", "is_alive": true, "hp": 20, "max_hp": 30,
+                "block": 0, "powers": [], "next_move_id": "BITE_MOVE",
+                "intents": [{"intent_type": "Attack", "damage": 6, "hits": 1}]}],
+            "potions": [],
+            "run_state": {"gold": 1, "character": "SILENT", "ascension": 10, "master_deck": [],
+                "relics": [{"id": "RING_OF_THE_SNAKE"}, {"id": "NEOWS_SACRIFICE"},
+                           {"id": "DOWSING_ROD"}, {"id": "ANCHOR"}]},
+        });
+        let (wire, warnings) = combat_wire_from_bridge(&board, "Silent", 10).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let ids: Vec<&str> = wire["player"]["relics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["RING_OF_THE_SNAKE", "ANCHOR"]);
+        let d = &wire["deck"];
+        assert_eq!(d["hand"][0]["flags"], json!(["retain"]));
+        assert_eq!(d["hand"][1]["flags"], json!(["sly_turn", "retain_turn"]));
+        assert_eq!(d["hand"][2]["flags"], json!(["sly"]));
+        assert_eq!(d["draw_pile"][0]["pile_flags"], json!(["sly"]));
+        assert_eq!(d["discard_pile"][0]["pile_flags"], json!(["sly_turn"]));
+        assert_eq!(d["exhaust_pile"][0]["flags"], json!(["retain"]));
+        let st = sts2_wire::state_from_wire(&&wire).unwrap();
+        let p = &st.player;
+        assert_eq!(p.sly_this_combat.as_slice(), [p.hand[2], p.draw[0]]);
+        assert_eq!(p.sly_this_turn.as_slice(), [p.hand[1], p.discard[0]]);
+        assert_eq!(p.retain_this_turn.as_slice(), [p.hand[1]]);
+        let retains = |u| {
+            sts2_core::card_effects::card_retain_inst(sts2_core::card_by_uid(&st.cards, u).unwrap())
+        };
+        assert!(retains(p.hand[0]) && retains(p.exhaust[0]) && !retains(p.hand[1]));
     }
 
     /// The Fool's starter relic (v0.113.0-only) by id, its title localized.
