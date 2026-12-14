@@ -146,11 +146,55 @@ struct FightSnap {
 #[derive(Clone, Debug)]
 struct SelectPlan {
     floor: i64,
+    /// The select's source and round, and the cards it offered: how an ask
+    /// after a pick that names no count is told from a new select
+    /// ([`SelectPlan::already_taken`]).
+    source: Option<String>,
+    round: Option<i64>,
+    offered: Vec<Ident>,
     picks: Vec<Ident>,
     head: String,
     /// The estimate of the select's first read: the later picks of the same
     /// set read nothing again.
     estimate: Value,
+}
+
+impl SelectPlan {
+    /// How many of the planned picks the select `state` shows as taken
+    /// although it names no count: the mod sends `selected_count` only once
+    /// the selection may stop, so a "discard 2" hand select comes again
+    /// after its first pick as a plain select with one card fewer. The same
+    /// source in the same round, offering the planned select's cards less the
+    /// first picks of the plan, with a pick of it still to go; 0 otherwise.
+    fn already_taken(&self, state: &Value, want: &[Ident], floor: i64) -> usize {
+        let k = self.offered.len().saturating_sub(want.len());
+        if k == 0
+            || k >= self.picks.len()
+            || self.floor != floor
+            || self.source != select_source(state)
+            || self.round != get(get(state, "combat"), "round").as_i64()
+        {
+            return 0;
+        }
+        let mut left = self.offered.clone();
+        for p in &self.picks[..k] {
+            let Some(at) = left.iter().position(|o| o == p) else {
+                return 0;
+            };
+            left.remove(at);
+        }
+        let same = want.iter().all(|w| {
+            left.iter()
+                .position(|o| o == w)
+                .map(|at| left.remove(at))
+                .is_some()
+        });
+        if same {
+            k
+        } else {
+            0
+        }
+    }
 }
 
 /// `(floor, deck size, gold)` of a request.
@@ -1905,11 +1949,15 @@ fn pile_card_label(state: &Value, ident: Ident) -> String {
 /// The model's greedy picks through the choice `sim` stands on (the host has
 /// not observed it yet): the option indices picked, in order, or `None`
 /// when the host offers something other than the choice's picks.
+///
+/// With `only` (the picks already taken of the choice) the picks end with
+/// that choice; without, they go on through any choice the last pick opened.
 fn greedy_choice(
     model: &Model,
     h: &mut Host,
     sim: &mut RunManager,
     taken: &mut Vec<crate::draw_first::Taken>,
+    only: Option<usize>,
 ) -> Result<Option<Vec<usize>>, String> {
     let mut picked = Vec::new();
     for _ in 0..MAX_CHOICE_PICKS {
@@ -1941,15 +1989,34 @@ fn greedy_choice(
         if let Some(o) = option {
             picked.push(o);
         }
-        let open = sim
-            .combat
-            .as_ref()
-            .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
-        if option.is_none() || !open {
+        if option.is_none()
+            || !choice_open(sim)
+            || only.is_some_and(|n| opened_another(sim, n + picked.len()))
+        {
             return Ok(Some(picked));
         }
     }
     Ok(None)
+}
+
+/// The fight stands on an open choice.
+fn choice_open(rm: &RunManager) -> bool {
+    rm.combat
+        .as_ref()
+        .is_some_and(|c| !c.is_over && c.pending_choice.is_some())
+}
+
+/// The open choice is another than the one `picks` picks were taken of: a
+/// choice still being picked through holds them ([`PendingChoice::picked`]),
+/// the one its last pick opened holds none.
+///
+/// [`PendingChoice::picked`]: sts2_core::PendingChoice::picked
+fn opened_another(rm: &RunManager, picks: usize) -> bool {
+    rm.combat
+        .as_ref()
+        .filter(|c| !c.is_over)
+        .and_then(|c| c.pending_choice.as_ref())
+        .is_some_and(|p| p.picked.len() < picks)
 }
 
 /// The fight's board as the plan walk compares it (`get_state`), on an
@@ -2688,7 +2755,8 @@ pub fn plan_rollout_forced(
                 let top1 = top_mark(&sim);
                 // The model picks the choice: the forced line ends here.
                 forced = [].iter();
-                let Some(picks) = greedy_choice(model, &mut h, &mut sim, &mut picks_taken)? else {
+                let Some(picks) = greedy_choice(model, &mut h, &mut sim, &mut picks_taken, None)?
+                else {
                     break;
                 };
                 let mut named = Vec::new();
@@ -2880,13 +2948,18 @@ impl AlphaDefect {
         let t0 = Instant::now();
         let cards: Vec<Value> = py::list(state, "cards").to_vec();
         let floor = get(state, "floor").as_i64().unwrap_or(-1);
-        if selected_count(state) > 0 {
+        let want: Option<Vec<Ident>> = cards.iter().map(mod_ident).collect();
+        let told = usize::try_from(selected_count(state)).unwrap_or(0);
+        let taken = match (told, &t.select_plan, &want) {
+            (0, Some(plan), Some(want)) => plan.already_taken(state, want, floor),
+            _ => told,
+        };
+        if taken > 0 {
             let Some(plan) = t.select_plan.clone().filter(|p| p.floor == floor) else {
                 return Err(unavailable(tr(
                     "AlphaDefect did not plan this select's earlier picks",
                 )));
             };
-            let taken = usize::try_from(selected_count(state)).unwrap_or(0);
             let next = plan.picks.iter().skip(taken).find_map(|want| {
                 cards
                     .iter()
@@ -2915,10 +2988,7 @@ impl AlphaDefect {
             advice = tag(s, advice, Some(plan.estimate));
             return Ok(advice);
         }
-        let want: Vec<Ident> = cards
-            .iter()
-            .map(mod_ident)
-            .collect::<Option<_>>()
+        let want = want
             .ok_or_else(|| unavailable(tr("an offered card AlphaDefect's engine does not know")))?;
         let opened = self.open_select(s.build, t, state, &want, floor, fight)?;
         let Opened {
@@ -2981,13 +3051,14 @@ impl AlphaDefect {
             let mut moves = vec![crate::draw_first::Taken::Pick(uid)];
             let mut h = host.clone();
             let mut sim = rm.clone();
-            let open = h.step(&mut sim, out.argmax()).is_ok()
-                && sim
-                    .combat
-                    .as_ref()
-                    .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
-            if open {
-                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim, &mut moves) {
+            let stepped = h.step(&mut sim, out.argmax()).is_ok();
+            if stepped && opened_another(&sim, 1) {
+                // The pick closed this select and opened the next one (a
+                // discarded Sly card's own): that one is asked by itself.
+            } else if stepped && choice_open(&sim) {
+                if let Ok(Some(more)) =
+                    greedy_choice(model, &mut h, &mut sim, &mut moves, Some(picks.len()))
+                {
                     picks.extend(more);
                     taken = Some(moves);
                 }
@@ -3117,6 +3188,9 @@ impl AlphaDefect {
         }
         t.select_plan = Some(SelectPlan {
             floor,
+            source: select_source(state),
+            round: get(get(state, "combat"), "round").as_i64(),
+            offered: want.clone(),
             picks: picked.iter().map(|&j| want[j]).collect(),
             head,
             estimate: est,
@@ -3126,9 +3200,13 @@ impl AlphaDefect {
     }
 
     /// The choice of the select offering `want`, open on the engine: a
-    /// turn hook's rebuilt ([`Self::inject_select`]), any other replayed
-    /// from the fight's last board ([`Self::replay_select`]), by the
-    /// select's source ([`select_source`]).
+    /// hook's rebuilt ([`Self::inject_select`]), any other replayed from the
+    /// fight's last board ([`Self::replay_select`]), by the select's source
+    /// ([`select_source`]). A choice no replay stands on is rebuilt on the
+    /// select's own board ([`Self::rebuild_select`]): the opener drew first,
+    /// and the replay drew other cards than the game; another select's pick
+    /// opened it (a discarded Sly card's own); no board of the fight was read
+    /// before it.
     fn open_select(
         &self,
         build: GameVersion,
@@ -3139,11 +3217,17 @@ impl AlphaDefect {
         fight: Option<sts2_core::CombatState>,
     ) -> Result<Opened, InstinctError> {
         let source = select_source(state);
-        match source.as_deref().and_then(turn_start_choice) {
-            // A turn's hook opened it: no move to replay; the fight as the
-            // select shows it, on the hook's choice.
-            Some((kind, origin)) => self.inject_select(build, t, state, want, kind, origin, fight),
-            None => Self::replay_select(t, state, want, source.as_deref(), floor),
+        match source.as_deref().and_then(hook_choice) {
+            // A hook opened it: no move to replay; the fight as the select
+            // shows it, on the hook's choice.
+            Some(hook) => Self::inject_select(build, t, state, want, &hook, fight),
+            None => Self::replay_select(t, state, want, source.as_deref(), floor).or_else(|why| {
+                Self::rebuild_select(build, t, state, want, fight).map_err(|e| match e {
+                    // The replay's reason, when the rebuild has none to add.
+                    None => why,
+                    Some(e) => e,
+                })
+            }),
         }
     }
 
@@ -3188,21 +3272,51 @@ impl AlphaDefect {
         Self::replay_opener(snap, want, source, source_target, embedded)
     }
 
-    /// A select a turn's hook opened (Toasty Mittens', Tyranny's exhaust,
-    /// Tools of the Trade's discard, Gambling Chip's mulligan, Entropy's
-    /// transform): the fight as the select's embedded board shows it (or
-    /// `fight`, the fidelity check's engine state), rebuilt as a fight
-    /// request is, with the hook's choice open over the offered hand cards.
+    /// A select a hook opened (Toasty Mittens', Tyranny's exhaust, Tools of
+    /// the Trade's discard, Gambling Chip's mulligan, Entropy's transform,
+    /// Choices Paradox' and Toolbox' generated cards, Stratagem's and
+    /// Foregone Conclusion's draw-pile picks): the select's own fight
+    /// ([`Self::select_fight`]) with the hook's choice open over the offered
+    /// cards.
     fn inject_select(
-        &self,
         build: GameVersion,
-        t: &mut RunTrack,
+        t: &RunTrack,
         state: &Value,
         want: &[Ident],
-        kind: sts2_core::ChoiceKind,
-        origin: sts2_core::ChoiceOrigin,
+        hook: &HookChoice,
         fight: Option<sts2_core::CombatState>,
     ) -> Result<Opened, InstinctError> {
+        let mut rm = Self::select_fight(build, t, state, fight)?;
+        let Some(map) = rm
+            .combat
+            .as_mut()
+            .and_then(|c| open_choice(c, state, want, &hook.template(), hook.pile))
+        else {
+            return Err(unavailable(match hook.pile {
+                Some(sts2_core::cards::PileKind::Draw) => {
+                    tr("the offered cards are not in the fight's draw pile")
+                }
+                _ => tr("the offered cards are not in the fight's hand"),
+            }));
+        };
+        Ok(Opened {
+            host: t.host.clone(),
+            rm,
+            map,
+            opener: format!("hook:{:?}", hook.kind),
+            from: None,
+        })
+    }
+
+    /// The run on the fight as the select's embedded board shows it (or
+    /// `fight`, the fidelity check's engine state), rebuilt as a fight
+    /// request is, with no choice open.
+    fn select_fight(
+        build: GameVersion,
+        t: &RunTrack,
+        state: &Value,
+        fight: Option<sts2_core::CombatState>,
+    ) -> Result<RunManager, InstinctError> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
         let mut board = get(state, "combat").clone();
         if let Some(b) = board.as_object_mut() {
@@ -3225,62 +3339,92 @@ impl AlphaDefect {
         };
         restore_pets(&mut fight, &board);
         crate::turn_history::seed(&mut fight, state);
-        fight.pending_choice = None;
-        // The offered cards, as the hand holds them (hand order).
-        let mut used = vec![false; want.len()];
-        let mut options = Vec::new();
-        for &u in &fight.player.hand {
-            let Some(c) = sts2_core::card_by_uid(&fight.cards, u) else {
-                continue;
-            };
-            let k = (c.card_id, c.upgraded || c.extra_upgrades > 0);
-            if let Some(j) = (0..want.len()).find(|&j| !used[j] && want[j] == k) {
-                used[j] = true;
-                options.push(sts2_core::ChoiceOption {
-                    card_id: k.0,
-                    upgraded: k.1,
-                    card_uid: Some(u),
-                    source_pile: Some(sts2_core::cards::PileKind::Hand),
-                });
+        let floor = get(state, "floor").as_i64().unwrap_or(-1);
+        if let Some(last) = t.fight.as_ref().filter(|s| s.floor == floor) {
+            if let Some(before) = last.rm.combat.as_ref() {
+                carry_fired(&mut fight, before);
             }
         }
-        if used.iter().any(|u| !u) {
-            return Err(unavailable(tr(
-                "the offered cards are not in the fight's hand",
-            )));
-        }
-        let n = options.len();
-        let count = |k: &str, d: usize| {
-            get(state, k)
-                .as_u64()
-                .map_or(d, |v| usize::try_from(v).unwrap_or(d))
-                .min(n)
-        };
-        let max_select = count("max_select", 1).max(1);
-        let min_select = count("min_select", 1).min(max_select);
-        fight.pending_choice = Some(sts2_core::PendingChoice {
-            kind,
-            origin,
-            options,
-            min_select: u8::try_from(min_select).unwrap_or(u8::MAX),
-            max_select: u8::try_from(max_select).unwrap_or(u8::MAX),
-            can_skip: min_select == 0,
-            post_effect: None,
-            picked: smallvec::SmallVec::new(),
-        });
+        fight.pending_choice = None;
         let room = room_kind(&board);
         enter_live_combat(&mut rm, fight, &board, room);
         t.history(state).apply(&mut rm);
-        let Some(map) = rm.combat.as_mut().and_then(|c| match_options(c, want)) else {
-            return Err(unavailable(tr(
-                "the offered cards are not in the fight's hand",
-            )));
+        Ok(rm)
+    }
+
+    /// The select on its own board: its fight rebuilt
+    /// ([`Self::select_fight`]) with the choice its source opens, over the
+    /// offered cards. Which choice that is the engine says: the source is
+    /// used on a copy of the fight, and the choice it parks on is put on the
+    /// rebuilt one ([`probe_source`]). A select that names no source is the
+    /// card's on top of the play pile, else the one held hook's that offers
+    /// so many cards.
+    ///
+    /// `Err(None)`: nothing the request names opens a choice here.
+    fn rebuild_select(
+        build: GameVersion,
+        t: &RunTrack,
+        state: &Value,
+        want: &[Ident],
+        fight: Option<sts2_core::CombatState>,
+    ) -> Result<Opened, Option<InstinctError>> {
+        if fight.is_none() && !get(get(state, "combat"), "player").is_object() {
+            return Err(None);
+        }
+        let mut rm = Self::select_fight(build, t, state, fight).map_err(Some)?;
+        let c = rm.combat.as_mut().ok_or(None)?;
+        let named = get(state, "source_model")
+            .as_str()
+            .filter(|_| select_source(state).is_some());
+        let source = match named {
+            Some(raw) => SelectSource::named(raw, get(state, "source_kind").as_str()),
+            None => c
+                .player
+                .play
+                .last()
+                .and_then(|&u| sts2_core::card_by_uid(&c.cards, u))
+                .map(|k| SelectSource::Card(k.card_id)),
+        };
+        let (opener, map) = match source {
+            Some(source) => {
+                let upgraded = get(state, "source_upgraded").as_bool().unwrap_or(false);
+                let probed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    probe_source(c, source, upgraded)
+                }))
+                .ok()
+                .flatten()
+                .ok_or(None)?;
+                c.pending_potion_hook_resume = probed.potion;
+                let pile = probed.choice.options.first().and_then(|o| o.source_pile);
+                let generated = probed.choice.options.iter().all(|o| o.card_uid.is_none());
+                let map = open_choice(
+                    c,
+                    state,
+                    want,
+                    &probed.choice,
+                    if generated { None } else { pile },
+                )
+                .ok_or(None)?;
+                (source.opener(), map)
+            }
+            None if named.is_none() => {
+                // Combat start: no card is in play and no source is named.
+                let mut held = held_hooks(c)
+                    .into_iter()
+                    .filter(|h| h.offers.is_some_and(|n| n == want.len()));
+                let (Some(hook), None) = (held.next(), held.next()) else {
+                    return Err(None);
+                };
+                let map = open_choice(c, state, want, &hook.template(), hook.pile).ok_or(None)?;
+                (format!("hook:{:?}", hook.kind), map)
+            }
+            None => return Err(None),
         };
         Ok(Opened {
             host: t.host.clone(),
             rm,
             map,
-            opener: format!("hook:{kind:?}"),
+            opener,
             from: None,
         })
     }
@@ -3457,16 +3601,70 @@ impl AlphaDefect {
     }
 }
 
-/// The choice a turn's hook opens, by the select's `source_model`
-/// ([`source_norm`]ed): the hand selects the engine's turn-start hooks park
-/// (`card_select::TURN_START_*_SOURCES`), with the origin the engine's own
-/// hook states for it (the C# command and prompt of that hook).
-fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::ChoiceOrigin)> {
+/// The once-a-fight relics `before` (the same fight, earlier) had fired,
+/// fired on `fight` too: the board shows no sign of it (Permafrost,
+/// Centennial Puzzle, Vambrace), and a fired one stays so until the fight is
+/// over. The engine keeps it in the counter's first bit.
+fn carry_fired(fight: &mut sts2_core::CombatState, before: &sts2_core::CombatState) {
+    let fired = |r: &sts2_core::Relic, round: i32| {
+        let key = format!("RELIC.{}", r.kind.python_name());
+        fool_alphadefect_adapter::obs::relics::status(&key, r.counter, round, true).2
+    };
+    let round = i32::from(before.turn_number());
+    for i in 0..fight.relics.len() {
+        let r = fight.relics[i];
+        let was = before.relics.iter().find(|b| b.kind == r.kind);
+        if !fired(&r, round) && was.is_some_and(|b| fired(b, round)) {
+            fight.relics[i].counter |= 1;
+        }
+    }
+}
+
+/// A choice a hook opens, not a move of the player.
+struct HookChoice {
+    kind: sts2_core::ChoiceKind,
+    origin: sts2_core::ChoiceOrigin,
+    /// The pile the offered cards are in; `None`: generated ones.
+    pile: Option<sts2_core::cards::PileKind>,
+    /// How many cards a generated offer holds.
+    offers: Option<usize>,
+}
+
+impl HookChoice {
+    /// The choice with nothing offered yet ([`open_choice`]).
+    fn template(&self) -> sts2_core::PendingChoice {
+        sts2_core::PendingChoice {
+            kind: self.kind,
+            origin: self.origin,
+            options: Vec::new(),
+            min_select: 1,
+            max_select: 1,
+            can_skip: false,
+            post_effect: None,
+            picked: smallvec::SmallVec::new(),
+        }
+    }
+}
+
+/// The choice a hook opens, by the select's `source_model`
+/// ([`source_norm`]ed): the selects the engine's turn-start and shuffle
+/// hooks park (`card_select::TURN_START_*_SOURCES`), with the origin the
+/// engine's own hook states for it (the C# command and prompt of that hook).
+fn hook_choice(source: &str) -> Option<HookChoice> {
+    use sts2_core::cards::PileKind;
     use sts2_core::{
         ChoiceKind as K, ChoiceOrigin as O, PowerKind, PromptKey, RelicKind, SelectMode,
     };
+    let hook = |kind, origin, pile, offers| HookChoice {
+        kind,
+        origin,
+        pile,
+        offers,
+    };
+    let hand = |kind, origin| hook(kind, origin, Some(PileKind::Hand), None);
+    let draw = |kind, origin| hook(kind, origin, Some(PileKind::Draw), None);
     Some(match source {
-        "TOASTYMITTENS" => (
+        "TOASTYMITTENS" => hand(
             K::ExhaustFromHand,
             O::relic(
                 RelicKind::ToastyMittens,
@@ -3474,7 +3672,7 @@ fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::
                 PromptKey::ToExhaust,
             ),
         ),
-        "TYRANNY" | "TYRANNYPOWER" => (
+        "TYRANNY" | "TYRANNYPOWER" => hand(
             K::ExhaustFromHand,
             O::power(
                 PowerKind::Tyranny,
@@ -3482,7 +3680,7 @@ fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::
                 PromptKey::ToExhaust,
             ),
         ),
-        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => (
+        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => hand(
             K::DiscardFromHand,
             O::power(
                 PowerKind::ToolsOfTheTrade,
@@ -3490,7 +3688,7 @@ fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::
                 PromptKey::ToDiscard,
             ),
         ),
-        "GAMBLINGCHIP" => (
+        "GAMBLINGCHIP" => hand(
             K::DiscardFromHandAndDraw,
             O::relic(
                 RelicKind::GamblingChip,
@@ -3498,7 +3696,7 @@ fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::
                 PromptKey::Own,
             ),
         ),
-        "ENTROPY" | "ENTROPYPOWER" => (
+        "ENTROPY" | "ENTROPYPOWER" => hand(
             K::EntropyTransformInHand,
             O::power(
                 PowerKind::Entropy,
@@ -3506,8 +3704,240 @@ fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::
                 PromptKey::ToTransform,
             ),
         ),
+        "STRATAGEM" | "STRATAGEMPOWER" => draw(
+            K::AddFromDrawToHand,
+            O::power(
+                PowerKind::Stratagem,
+                SelectMode::FromCombatPile,
+                PromptKey::Own,
+            ),
+        ),
+        "FOREGONECONCLUSION" | "FOREGONECONCLUSIONPOWER" => draw(
+            K::ForegoneConclusionFromDraw,
+            O::power(
+                PowerKind::ForegoneConclusion,
+                SelectMode::FromCombatPile,
+                PromptKey::Own,
+            ),
+        ),
+        "CHOICESPARADOX" => hook(
+            K::AddGeneratedRetainedToHand,
+            O::relic(
+                RelicKind::ChoicesParadox,
+                SelectMode::FromSimpleGrid,
+                PromptKey::Own,
+            ),
+            None,
+            Some(5),
+        ),
+        "TOOLBOX" => hook(K::AddGeneratedToHand, O::CHOOSE_A_CARD, None, Some(3)),
         _ => return None,
     })
+}
+
+/// The combat-start hooks with a generated offer the player holds: what
+/// opened a select that names no source before any card was played.
+fn held_hooks(c: &sts2_core::CombatState) -> Vec<HookChoice> {
+    use sts2_core::RelicKind as R;
+    [
+        (R::ChoicesParadox, "CHOICESPARADOX"),
+        (R::Toolbox, "TOOLBOX"),
+    ]
+    .into_iter()
+    .filter(|(r, _)| c.relics.owns(*r))
+    .filter_map(|(_, name)| hook_choice(name))
+    .collect()
+}
+
+/// What the player used to open a select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectSource {
+    Card(sts2_core::cards::CardId),
+    Potion(sts2_core::potions::PotionKind),
+}
+
+impl SelectSource {
+    /// The card or potion `raw` (the request's `source_model`) names, of the
+    /// kind the mod states, if it does.
+    fn named(raw: &str, kind: Option<&str>) -> Option<Self> {
+        let raw = raw.rsplit('.').next().unwrap_or(raw);
+        let card = || sts2_content::names::card_id_from_str(raw).map(Self::Card);
+        let potion = || sts2_content::names::potion_kind_from_str(raw).map(Self::Potion);
+        match kind {
+            Some("card") => card(),
+            Some("potion") => potion(),
+            None => card().or_else(potion),
+            Some(_) => None,
+        }
+    }
+
+    /// [`Opened::opener`].
+    fn opener(self) -> String {
+        match self {
+            Self::Card(id) => format!("card:{}", id.to_python_name()),
+            Self::Potion(k) => format!("potion:{}", k.python_name()),
+        }
+    }
+}
+
+/// The choice a source opened on a copy of the fight ([`probe_source`]).
+struct Probed {
+    choice: sts2_core::PendingChoice,
+    potion: Option<sts2_core::PendingPotionHookResume>,
+}
+
+/// The choice `source` opens on the fight `c`, read off a copy of it that
+/// uses it. A card is auto-played off the play pile (no cost, no play limit:
+/// both were met when the game played it); `c` gets the copy put there if
+/// its board shows none. A potion is drunk off the belt.
+fn probe_source(
+    c: &mut sts2_core::CombatState,
+    source: SelectSource,
+    upgraded: bool,
+) -> Option<Probed> {
+    // The copy's creatures outlast the probe: its damage was dealt by the
+    // game already, and lands on a target of its own here.
+    let copy = |c: &sts2_core::CombatState| {
+        let mut sim = c.clone();
+        for x in sim.creatures.iter_mut().filter(|x| x.current_hp > 0) {
+            x.max_hp = x.max_hp.max(9999);
+            x.current_hp = x.max_hp;
+        }
+        sim
+    };
+    let mut sim;
+    match source {
+        SelectSource::Card(id) => {
+            let in_play =
+                |c: &sts2_core::CombatState| {
+                    c.player.play.iter().rev().copied().find(|&u| {
+                        sts2_core::card_by_uid(&c.cards, u).is_some_and(|k| k.card_id == id)
+                    })
+                };
+            let uid = match in_play(c) {
+                Some(u) => u,
+                None => {
+                    let mut card = sts2_core::build_card_for_version(id, upgraded, c.game_version)?;
+                    let n = u32::try_from(c.cards.len()).ok()?.checked_add(1)?;
+                    let uid = sts2_core::CardUid::new(n)?;
+                    card.uid = uid;
+                    c.cards.push(card);
+                    c.player.play.push(uid);
+                    uid
+                }
+            };
+            sim = copy(c);
+            sts2_core::combat_loop::auto_play_card_on_play(&mut sim, uid, None);
+        }
+        SelectSource::Potion(kind) => {
+            sim = copy(c);
+            sim.player.potions.clear();
+            sim.player.potion_slot_indices.clear();
+            sim.player.potions.push(kind);
+            sim.player.potion_slot_indices.push(0);
+            let target = c
+                .enemy_uids
+                .iter()
+                .position(|u| c.creatures.iter().any(|x| x.id == u.0 && x.current_hp > 0))
+                .and_then(|i| u8::try_from(i).ok());
+            for target in [target, None] {
+                sts2_core::apply(
+                    &mut sim,
+                    sts2_core::Action::DrinkPotion {
+                        potion_slot: 0,
+                        target,
+                    },
+                );
+                if sim.pending_choice.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    if sim.is_over {
+        return None;
+    }
+    Some(Probed {
+        choice: sim.pending_choice?,
+        potion: sim.pending_potion_hook_resume,
+    })
+}
+
+/// Open the choice `like` on the fight `c` over the offered cards `want`:
+/// the cards of `pile` (in hand order for the hand, as the engine offers
+/// it, as the request lists them for the others), or generated ones
+/// (`None`), with the request's pick counts. The engine option -> offered
+/// card map; `None`, and no choice, when the pile does not hold them.
+fn open_choice(
+    c: &mut sts2_core::CombatState,
+    state: &Value,
+    want: &[Ident],
+    like: &sts2_core::PendingChoice,
+    pile: Option<sts2_core::cards::PileKind>,
+) -> Option<Vec<usize>> {
+    use sts2_core::cards::PileKind;
+    let options: Vec<sts2_core::ChoiceOption> = match pile {
+        None => want
+            .iter()
+            .map(|&(card_id, upgraded)| sts2_core::ChoiceOption {
+                card_id,
+                upgraded,
+                card_uid: None,
+                source_pile: None,
+            })
+            .collect(),
+        Some(pile) => {
+            let mut used = vec![false; want.len()];
+            let mut found = Vec::with_capacity(want.len());
+            for u in sts2_core::cards::pile_iter(&c.player, pile) {
+                let Some(k) = sts2_core::card_by_uid(&c.cards, u) else {
+                    continue;
+                };
+                let k = (k.card_id, k.upgraded || k.extra_upgrades > 0);
+                if let Some(j) = (0..want.len()).find(|&j| !used[j] && want[j] == k) {
+                    used[j] = true;
+                    found.push((
+                        j,
+                        sts2_core::ChoiceOption {
+                            card_id: k.0,
+                            upgraded: k.1,
+                            card_uid: Some(u),
+                            source_pile: Some(pile),
+                        },
+                    ));
+                }
+            }
+            if used.iter().any(|u| !u) {
+                return None;
+            }
+            if pile != PileKind::Hand {
+                found.sort_by_key(|(j, _)| *j);
+            }
+            found.into_iter().map(|(_, o)| o).collect()
+        }
+    };
+    let n = options.len();
+    let count = |k: &str, d: u8| {
+        get(state, k)
+            .as_u64()
+            .map_or(usize::from(d), |v| usize::try_from(v).unwrap_or(n))
+            .min(n)
+    };
+    let max_select = count("max_select", like.max_select).max(1);
+    let min_select = count("min_select", like.min_select).min(max_select);
+    c.pending_choice = Some(sts2_core::PendingChoice {
+        options,
+        min_select: u8::try_from(min_select).unwrap_or(u8::MAX),
+        max_select: u8::try_from(max_select).unwrap_or(u8::MAX),
+        can_skip: min_select == 0 || like.can_skip,
+        picked: smallvec::SmallVec::new(),
+        ..like.clone()
+    });
+    let map = match_options(c, want);
+    if map.is_none() {
+        c.pending_choice = None;
+    }
+    map
 }
 
 /// A select card's label: its name, else its id.
@@ -4111,6 +4541,55 @@ mod tests {
         let asked = state["floor"].as_i64().zip(state["act"].as_i64());
         let asked = asked.map(|(f, a)| sts2_core::runstate::engine_total_floor(f, a));
         assert_eq!(asked, Some(floor.into()), "the floor the player stands on");
+    }
+
+    /// A relic that fires once a fight stays fired on the fight rebuilt for a
+    /// select; no other relic's counter is carried.
+    #[test]
+    fn a_relic_fired_this_fight_stays_fired() {
+        use sts2_core::RelicKind as R;
+        let fight = |relics: &[(R, i32)]| {
+            let mut c = sts2_core::CombatState::default();
+            for &(kind, counter) in relics {
+                let mut r = sts2_core::Relic::new(std::num::NonZeroU32::MIN, kind);
+                r.counter = counter;
+                c.relics.push(r);
+            }
+            c
+        };
+        let kinds = [R::Permafrost, R::CentennialPuzzle, R::Kunai, R::PaelsEye];
+        let before = fight(&[(kinds[0], 1), (kinds[1], 0), (kinds[2], 2), (kinds[3], 1)]);
+        let mut now = fight(&[(kinds[0], 0), (kinds[1], 0), (kinds[2], 0), (kinds[3], 2)]);
+        carry_fired(&mut now, &before);
+        let counters: Vec<i32> = now.relics.iter().map(|r| r.counter).collect();
+        assert_eq!(counters, [1, 0, 0, 3]);
+    }
+
+    /// A pick that resolves the select and opens another one is that
+    /// select's last: a choice picked through keeps the picks it holds.
+    #[test]
+    fn a_choice_the_last_pick_opened_is_another_one() {
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let case = include_str!("../tests/fixtures/dominance_cases.jsonl")
+            .lines()
+            .next();
+        let case: Value = serde_json::from_str(case.expect("a case")).expect("json");
+        let mut rm = read_board(&case["board"], None).rm;
+        let open = |n: usize| sts2_core::PendingChoice {
+            kind: sts2_core::ChoiceKind::DiscardFromHand,
+            origin: sts2_core::ChoiceOrigin::LEGACY,
+            options: Vec::new(),
+            min_select: 1,
+            max_select: 2,
+            can_skip: false,
+            post_effect: None,
+            picked: (0..n).map(|i| i as _).collect(),
+        };
+        assert!(!opened_another(&rm, 1) && !choice_open(&rm));
+        rm.combat.as_mut().expect("a fight").pending_choice = Some(open(1));
+        assert!(choice_open(&rm) && !opened_another(&rm, 1));
+        rm.combat.as_mut().expect("a fight").pending_choice = Some(open(0));
+        assert!(choice_open(&rm) && opened_another(&rm, 1));
     }
 
     #[test]

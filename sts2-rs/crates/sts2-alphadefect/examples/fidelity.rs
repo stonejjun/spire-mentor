@@ -44,6 +44,10 @@
 //! board and its engine wire's player, `FID_KEY=<prefix>`
 //! prints the frames whose diff starts so, `FID_KINDS=1` every decision's
 //! kind and candidates, `FID_VALUES=1` the reference's value head,
+//! `FID_SELECT=engine` hands a rebuilt in-fight select the reference's own
+//! fight under `--fight board` too, in place of its embedded board,
+//! `FID_FAIL=1` every decision the brain gave no answer for, with what
+//! opened it and the moves before it,
 //! `--dump F` (`FID_DUMP_N` per surface) the requests as the mod sends them.
 //!
 //! ```text
@@ -227,6 +231,8 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
                     o["counter"] = json!(shown);
                 }
             }
+            let c = rs.relic_counters.get(r).copied().unwrap_or(0);
+            relic_state(&mut o, c, 0, false);
             o
         })
         .collect();
@@ -303,6 +309,25 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
         }
     }
     env
+}
+
+/// The relic's `is_used_up` and `status` on the wire, as C# holds them
+/// (`RelicModel.IsUsedUp`, `Status`): what the reference's encoder reads off
+/// the engine's `counter`. Melting disables a relic (`MeltRelicInternal`).
+fn relic_state(o: &mut Value, counter: i32, round: i32, in_combat: bool) {
+    use fool_alphadefect_adapter::obs::relics;
+    let key = format!("RELIC.{}", o["id"].as_str().unwrap_or(""));
+    let (_, _, used) = relics::display(&key, counter, round, in_combat);
+    let (active, disabled, _) = relics::status(&key, counter, round, in_combat);
+    let melted = o["is_melted"].as_bool().unwrap_or(false);
+    o["is_used_up"] = json!(used);
+    o["status"] = json!(if used || disabled || melted {
+        "Disabled"
+    } else if active {
+        "Active"
+    } else {
+        "Normal"
+    });
 }
 
 /// The floor of the last fight an event started (the envelope's room).
@@ -676,7 +701,16 @@ fn mod_board(rm: &RunManager, msg: &Value) -> Option<Value> {
         let cards = pile(k, name);
         b[k] = json!({"type": name, "count": cards.len(), "cards": cards});
     }
-    b["play_pile"] = json!({"type": "Play", "count": 0, "cards": []});
+    // A select's board: the card that opened it waits here for the picks.
+    let play: Vec<Value> = c
+        .player
+        .play
+        .iter()
+        .filter_map(|&u| sts2_core::card_by_uid(&c.cards, u))
+        .enumerate()
+        .map(|(i, k)| card_obj(k, Some(i)))
+        .collect();
+    b["play_pile"] = json!({"type": "Play", "count": play.len(), "cards": play});
     let enemies: Vec<Value> = w["encounter"]
         .as_array()
         .into_iter()
@@ -750,6 +784,13 @@ fn mod_board(rm: &RunManager, msg: &Value) -> Option<Value> {
                     }
                 }
             }
+            // A counter the engine keeps on the run stands there in a fight
+            // too.
+            if !fool_alphadefect_adapter::obs::relics::run_level(&id) {
+                let n = live["counter"].as_i64().unwrap_or(0);
+                let n = i32::try_from(n).unwrap_or(i32::MAX);
+                relic_state(r, n, i32::from(c.turn_number()), true);
+            }
         }
     }
     b["orbs"] = json!([]);
@@ -790,7 +831,9 @@ fn world_action(rm: &RunManager, a: Option<&RunAction>) -> Option<Value> {
 /// board), on the first pick of the reference's choice: `(bucket, message)`
 /// by choice kind. The cards carry no names: the brain matches them to
 /// the engine's options by id and upgrade.
-fn fight_select_message(rm: &RunManager, seed: &str) -> Option<(String, Value)> {
+///
+/// `board`: the fight turn's request there, which the mod embeds whole.
+fn fight_select_message(rm: &RunManager, seed: &str, board: &Value) -> Option<(String, Value)> {
     let c = rm.combat.as_ref()?;
     let pc = c.pending_choice.as_ref()?;
     if !pc.picked.is_empty() {
@@ -835,7 +878,14 @@ fn fight_select_message(rm: &RunManager, seed: &str) -> Option<(String, Value)> 
             }
             K::DiscardFromHandAndDraw => ("GAMBLING_CHIP", "relic"),
             K::EntropyTransformInHand => ("ENTROPY_POWER", "power"),
-            _ => return None,
+            _ => {
+                use sts2_core::OriginModel as M;
+                return match pc.origin.model {
+                    M::Relic(r) => Some((r.python_name(), "relic")),
+                    M::Power(p) => Some((p.python_name(), "power")),
+                    _ => None,
+                };
+            }
         })
     };
     let (source, kind) = match (card, potion) {
@@ -851,7 +901,7 @@ fn fight_select_message(rm: &RunManager, seed: &str) -> Option<(String, Value)> 
         msg["source_model"] = json!(src.rsplit('.').next().unwrap_or(src));
         msg["source_kind"] = json!(kind);
     }
-    msg["combat"] = json!({"type": "combat_action"});
+    msg["combat"] = mod_board(rm, board)?;
     Some((format!("fight_select:{:?}", pc.kind), msg))
 }
 
@@ -1213,6 +1263,8 @@ fn main() {
         EVENT_FIGHT_FLOOR.store(-99, std::sync::atomic::Ordering::Relaxed);
         let mut stepped = false;
         let mut steps = 0;
+        // The reference's last moves (`FID_FAIL`).
+        let mut recent: Vec<String> = Vec::new();
         // The last fight read's plan trace, with the reference's move there.
         let mut plan_trace: Option<(Value, Vec<Value>)> = None;
         // The plan's picks on the choice the reference is in, and its own.
@@ -1413,7 +1465,7 @@ fn main() {
             let req = if fight_turn {
                 Some(("combat_action", "combat_action", fight_msg(&rm)))
             } else if in_fight_select {
-                fight_select_message(&rm, &seed).map(|(bucket, msg)| {
+                fight_select_message(&rm, &seed, &fight_msg(&rm)).map(|(bucket, msg)| {
                     let b: &'static str = interned
                         .entry(bucket.clone())
                         .or_insert_with(|| Box::leak(bucket.into_boxed_str()));
@@ -1558,10 +1610,14 @@ fn main() {
                         read
                     } else if in_fight_select {
                         // The reference's fight, off its choice: what the select's
-                        // embedded board says, for a turn hook's select.
+                        // embedded board says, for a select rebuilt on it. With
+                        // `--fight board` the embedded board itself, as live.
                         let mut c = rm.combat.as_ref().expect("fight").clone();
                         c.pending_choice = None;
-                        let fight = if args.fight == "wire" {
+                        let engine = std::env::var("FID_SELECT").is_ok_and(|v| v == "engine");
+                        let fight = if args.fight == "board" && !engine {
+                            None
+                        } else if args.fight == "wire" {
                             sts2_wire::emit::combat_state_to_value(&c)
                                 .ok()
                                 .and_then(|w| sts2_advisor::combat_mirror::build_state(&w).ok())
@@ -1681,6 +1737,34 @@ fn main() {
                     }
                     Err(e) => {
                         t.unavailable += 1;
+                        if std::env::var("FID_FAIL").is_ok() {
+                            let c = rm.combat.as_ref();
+                            let pc = c.and_then(|c| c.pending_choice.as_ref());
+                            println!(
+                                "FAIL {seed} {steps} {bucket} floor={} round={:?} source={} kind={} origin={:?} n={:?} play={:?} cards={} recent={recent:?}: {e}",
+                                rm.run_state.total_floor,
+                                c.map(|c| c.turn_number()),
+                                msg["source_model"],
+                                msg["source_kind"],
+                                pc.map(|p| p.origin.model),
+                                pc.map(|p| (p.min_select, p.max_select, p.can_skip)),
+                                c.map(|c| {
+                                    c.player
+                                        .play
+                                        .iter()
+                                        .filter_map(|&u| sts2_core::card_by_uid(&c.cards, u))
+                                        .map(|k| k.card_id.to_python_name())
+                                        .collect::<Vec<_>>()
+                                }),
+                                msg["cards"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|k| k["id"].as_str().unwrap_or("?"))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                            );
+                        }
                         let e: String = e.chars().take(80).collect();
                         *t.errors.entry(e).or_default() += 1;
                     }
@@ -1701,6 +1785,12 @@ fn main() {
                 if let Some(follow) = world_action(&rm, host.actions().get(a)) {
                     mirror.on_world_action(&follow);
                     let _ = mirror.take_log();
+                }
+            }
+            if std::env::var("FID_FAIL").is_ok() {
+                recent.push(keys_of_step(&rm, host.actions().get(a)));
+                if recent.len() > 4 {
+                    recent.remove(0);
                 }
             }
             if let Err(e) = host.step(&mut rm, a) {
@@ -1786,6 +1876,19 @@ fn main() {
             ms[ms.len() * 9 / 10],
             ms[ms.len() - 1]
         );
+    }
+}
+
+/// A reference move by name, for the `FID_FAIL` trail.
+fn keys_of_step(rm: &RunManager, a: Option<&RunAction>) -> String {
+    let Some(a) = a else { return "?".into() };
+    if let Some(k) = sts2_alphadefect::backend::choice_key(rm, a) {
+        return k.to_string();
+    }
+    match world_action(rm, Some(a)) {
+        Some(w) if !w["card"].is_null() => format!("play {}", w["card"]["id"]),
+        Some(w) if !w["potion"].is_null() => format!("potion {}", w["potion"]["id"]),
+        _ => sts2_wire::emit::run_action_to_value(a).to_string(),
     }
 }
 
